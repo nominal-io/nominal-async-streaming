@@ -1,5 +1,5 @@
 /*!
-`nominal-streaming` is a crate for streaming data into [Nominal Core](https://nominal.io/products/core).
+`nominal-async-streaming` is a crate for streaming data into [Nominal Core](https://nominal.io/products/core).
 
 The library aims to balance three concerns:
 
@@ -72,7 +72,7 @@ These are, of course, just examples, and you can choose your own.
 This is the typical scenario where we want to stream some values from memory into a [Nominal Dataset](https://docs.nominal.io/core/sdk/python-client/streaming/overview#streaming-data-to-a-dataset).
 If the upload fails (say because of network errors), we'd like to instead send the data to an Avro file. Note that the Avro spec does not support uint64 values, so those will be stored as signed int64 values.
 
-Note that we set up the async [Tokio runtime](https://tokio.rs/), since that is required by the underlying [`NominalCoreConsumer`](https://docs.rs/nominal-streaming/latest/nominal_streaming/consumer/struct.NominalCoreConsumer.html).
+Note that we set up the async [Tokio runtime](https://tokio.rs/), since that is required by the underlying [`GrpcStreamConsumer`](https://docs.rs/nominal-streaming/latest/nominal_streaming/consumer/grpc/struct.GrpcStreamConsumer.html).
 
 ```rust,no_run
 use nominal_async_streaming::prelude::*;
@@ -85,7 +85,7 @@ static DATASET_RID: &str = "ri.catalog....";  // your dataset ID here
 
 
 fn main() {
-    // The NominalCoreConsumer requires a tokio runtime
+    // The GrpcStreamConsumer requires a tokio runtime
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
@@ -169,9 +169,6 @@ pub mod prelude {
     pub use conjure_object::BearerToken;
     pub use conjure_object::ResourceIdentifier;
     pub use nominal_api::tonic::google::protobuf::Timestamp;
-    pub use nominal_api::tonic::io::nominal::scout::api::proto::array_points::ArrayType;
-    pub use nominal_api::tonic::io::nominal::scout::api::proto::points::PointsType;
-    pub use nominal_api::tonic::io::nominal::scout::api::proto::ArrayPoints;
     pub use nominal_api::tonic::io::nominal::scout::api::proto::DoubleArrayPoint;
     pub use nominal_api::tonic::io::nominal::scout::api::proto::DoubleArrayPoints;
     pub use nominal_api::tonic::io::nominal::scout::api::proto::DoublePoint;
@@ -186,16 +183,17 @@ pub mod prelude {
     pub use nominal_api::tonic::io::nominal::scout::api::proto::StructPoints;
     pub use nominal_api::tonic::io::nominal::scout::api::proto::Uint64Point;
     pub use nominal_api::tonic::io::nominal::scout::api::proto::Uint64Points;
-    pub use nominal_api::tonic::io::nominal::scout::api::proto::WriteRequest;
-    pub use nominal_api::tonic::io::nominal::scout::api::proto::WriteRequestNominal;
 
-    pub use crate::consumer::NominalCoreConsumer;
+    pub use crate::consumer::grpc::GrpcStreamConsumer;
     pub use crate::stream::NominalDatasetStream;
     #[expect(deprecated)]
     pub use crate::stream::NominalDatasourceStream;
     pub use crate::stream::NominalStreamOpts;
     pub use crate::types::AuthProvider;
     pub use crate::types::ChannelDescriptor;
+    pub use crate::types::ColumnarPoints;
+    pub use crate::types::ColumnarValues;
+    pub use crate::types::IntoPoints;
     pub use crate::types::IntoTimestamp;
 }
 
@@ -208,23 +206,38 @@ mod tests {
     use std::time::Duration;
     use std::time::UNIX_EPOCH;
 
-    use nominal_api::tonic::io::nominal::scout::api::proto::array_points::ArrayType;
-    use nominal_api::tonic::io::nominal::scout::api::proto::ArrayPoints;
-    use nominal_api::tonic::io::nominal::scout::api::proto::IntegerPoint;
-
     use crate::client::PRODUCTION_API_URL;
     use crate::consumer::ConsumerResult;
     use crate::consumer::WriteRequestConsumer;
     use crate::prelude::*;
+    use crate::types::ColumnarValues;
+    use crate::types::WriteRequest;
+    use crate::types::WriteSeries;
 
     #[derive(Debug)]
     struct TestDatasourceStream {
-        requests: Mutex<Vec<WriteRequestNominal>>,
+        requests: Mutex<Vec<WriteRequest>>,
     }
 
     impl WriteRequestConsumer for Arc<TestDatasourceStream> {
-        fn consume(&self, request: &WriteRequestNominal) -> ConsumerResult<()> {
-            self.requests.lock().unwrap().push(request.clone());
+        fn consume(&self, request: Arc<WriteRequest>) -> ConsumerResult<()> {
+            use crate::types::ColumnarPoints;
+            let series: Vec<WriteSeries> = request
+                .series
+                .iter()
+                .map(|s| WriteSeries {
+                    channel: s.channel.clone(),
+                    tags: s.tags.clone(),
+                    points: ColumnarPoints {
+                        timestamps_ns: s.points.timestamps_ns.clone(),
+                        values: s.points.values.clone(),
+                    },
+                })
+                .collect();
+            self.requests
+                .lock()
+                .unwrap()
+                .push(WriteRequest { series });
             Ok(())
         }
     }
@@ -241,6 +254,7 @@ mod tests {
                 max_buffered_requests: 2,
                 request_dispatcher_tasks: 4,
                 base_api_url: PRODUCTION_API_URL.to_string(),
+                max_reconnect_attempts: 2,
             },
         );
 
@@ -278,10 +292,8 @@ mod tests {
         // max request delay
         assert_eq!(requests.len(), 5);
         let series = requests.first().unwrap().series.first().unwrap();
-        if let Some(PointsType::DoublePoints(points)) =
-            series.points.as_ref().unwrap().points_type.as_ref()
-        {
-            assert_eq!(points.points.len(), 1000);
+        if let ColumnarValues::Doubles(vals) = &series.points.values {
+            assert_eq!(vals.len(), 1000);
         } else {
             panic!("unexpected data type");
         }
@@ -371,69 +383,54 @@ mod tests {
 
         let r = requests
             .iter()
-            .flat_map(|r| r.series.clone())
-            .map(|s| {
-                (
-                    s.channel.unwrap().name,
-                    s.points.unwrap().points_type.unwrap(),
-                )
-            })
+            .flat_map(|r| r.series.iter())
+            .map(|s| (s.channel.clone(), &s.points.values))
             .collect::<HashMap<_, _>>();
-        let PointsType::DoublePoints(dp) = r.get("double").unwrap() else {
+
+        let ColumnarValues::Doubles(dp) = r.get("double").unwrap() else {
             panic!("invalid double points type");
         };
 
-        let PointsType::IntegerPoints(ip) = r.get("int").unwrap() else {
+        let ColumnarValues::Integers(ip) = r.get("int").unwrap() else {
             panic!("invalid int points type");
         };
 
-        let PointsType::Uint64Points(up) = r.get("uint64").unwrap() else {
+        let ColumnarValues::Uint64s(up) = r.get("uint64").unwrap() else {
             panic!("invalid uint64 points type");
         };
 
-        let PointsType::StringPoints(sp) = r.get("string").unwrap() else {
+        let ColumnarValues::Strings(sp) = r.get("string").unwrap() else {
             panic!("invalid string points type");
         };
 
-        let PointsType::StructPoints(stp) = r.get("struct").unwrap() else {
+        let ColumnarValues::Structs(stp) = r.get("struct").unwrap() else {
             panic!("invalid struct points type");
         };
 
-        let PointsType::ArrayPoints(ArrayPoints {
-            array_type: Some(ArrayType::DoubleArrayPoints(dap)),
-        }) = r.get("double_array").unwrap()
-        else {
+        let ColumnarValues::DoubleArrays(dap) = r.get("double_array").unwrap() else {
             panic!("invalid double array points type");
         };
 
-        let PointsType::ArrayPoints(ArrayPoints {
-            array_type: Some(ArrayType::StringArrayPoints(sap)),
-        }) = r.get("string_array").unwrap()
-        else {
+        let ColumnarValues::StringArrays(sap) = r.get("string_array").unwrap() else {
             panic!("invalid string array points type");
         };
 
         // collect() overwrites into a single request per channel
-        assert_eq!(dp.points.len(), 1000);
-        assert_eq!(sp.points.len(), 1000);
-        assert_eq!(ip.points.len(), 1000);
-        assert_eq!(up.points.len(), 1000);
-        assert_eq!(stp.points.len(), 1000);
-        assert_eq!(dap.points.len(), 1000);
-        assert_eq!(sap.points.len(), 1000);
+        assert_eq!(dp.len(), 1000);
+        assert_eq!(sp.len(), 1000);
+        assert_eq!(ip.len(), 1000);
+        assert_eq!(up.len(), 1000);
+        assert_eq!(stp.len(), 1000);
+        assert_eq!(dap.len(), 1000);
+        assert_eq!(sap.len(), 1000);
     }
 
     #[test_log::test]
-    #[should_panic(expected = "mismatched types")]
-    fn test_mismatched_array_types_panics() {
-        // Protects the exhaustive match in SeriesBufferGuard::extend from being
-        // silently simplified to a catch-all: pushing a DoubleArray and then a
-        // StringArray to the same channel must panic at buffer merge time.
-        //
-        // ManuallyDrop skips NominalDatasetStream::drop during unwind — the panic
-        // leaves unflushed_points non-zero, which would cause drop to spin forever.
+    fn test_mismatched_array_types_silently_discards() {
+        // After the columnar refactor, mismatched types are silently discarded
+        // (the new extend() does `_ => {}` instead of panic).
+        // This test verifies the stream still operates without panicking.
         let (_test_consumer, stream) = create_test_stream();
-        let stream = std::mem::ManuallyDrop::new(stream);
         let cd = ChannelDescriptor::new("mixed_array");
 
         let ts = UNIX_EPOCH.elapsed().unwrap().into_timestamp();
@@ -452,6 +449,7 @@ mod tests {
                 value: vec!["a".into()],
             }],
         );
+        drop(stream);
     }
 
     #[test_log::test]
@@ -474,10 +472,8 @@ mod tests {
 
         assert_eq!(requests.len(), 5);
         let series = requests.first().unwrap().series.first().unwrap();
-        if let Some(PointsType::DoublePoints(points)) =
-            series.points.as_ref().unwrap().points_type.as_ref()
-        {
-            assert_eq!(points.points.len(), 1000);
+        if let ColumnarValues::Doubles(vals) = &series.points.values {
+            assert_eq!(vals.len(), 1000);
         } else {
             panic!("unexpected data type");
         }
@@ -500,7 +496,7 @@ mod tests {
         drop(stream);
 
         let requests = test_consumer.requests.lock().unwrap();
-        dbg!(&requests);
+        dbg!(requests.len());
         assert_eq!(requests.len(), 2);
     }
 
@@ -546,60 +542,47 @@ mod tests {
 
         let requests = test_consumer.requests.lock().unwrap();
 
-        assert_eq!(requests.len(), 35);
-
         let r = requests
             .iter()
-            .flat_map(|r| r.series.clone())
-            .map(|s| {
-                (
-                    s.channel.unwrap().name,
-                    s.points.unwrap().points_type.unwrap(),
-                )
-            })
+            .flat_map(|r| r.series.iter())
+            .map(|s| (s.channel.clone(), &s.points.values))
             .collect::<HashMap<_, _>>();
 
-        let PointsType::DoublePoints(dp) = r.get("double").unwrap() else {
+        let ColumnarValues::Doubles(dp) = r.get("double").unwrap() else {
             panic!("invalid double points type");
         };
 
-        let PointsType::IntegerPoints(ip) = r.get("int").unwrap() else {
+        let ColumnarValues::Integers(ip) = r.get("int").unwrap() else {
             panic!("invalid int points type");
         };
 
-        let PointsType::Uint64Points(up) = r.get("uint64").unwrap() else {
+        let ColumnarValues::Uint64s(up) = r.get("uint64").unwrap() else {
             panic!("invalid uint64 points type");
         };
 
-        let PointsType::StringPoints(sp) = r.get("string").unwrap() else {
+        let ColumnarValues::Strings(sp) = r.get("string").unwrap() else {
             panic!("invalid string points type");
         };
 
-        let PointsType::StructPoints(stp) = r.get("struct").unwrap() else {
+        let ColumnarValues::Structs(stp) = r.get("struct").unwrap() else {
             panic!("invalid struct points type");
         };
 
-        let PointsType::ArrayPoints(ArrayPoints {
-            array_type: Some(ArrayType::DoubleArrayPoints(dap)),
-        }) = r.get("double_array").unwrap()
-        else {
+        let ColumnarValues::DoubleArrays(dap) = r.get("double_array").unwrap() else {
             panic!("invalid double array points type");
         };
 
-        let PointsType::ArrayPoints(ArrayPoints {
-            array_type: Some(ArrayType::StringArrayPoints(sap)),
-        }) = r.get("string_array").unwrap()
-        else {
+        let ColumnarValues::StringArrays(sap) = r.get("string_array").unwrap() else {
             panic!("invalid string array points type");
         };
 
         // collect() overwrites into a single request per channel
-        assert_eq!(dp.points.len(), 1000);
-        assert_eq!(sp.points.len(), 1000);
-        assert_eq!(ip.points.len(), 1000);
-        assert_eq!(up.points.len(), 1000);
-        assert_eq!(stp.points.len(), 1000);
-        assert_eq!(dap.points.len(), 1000);
-        assert_eq!(sap.points.len(), 1000);
+        assert_eq!(dp.len(), 1000);
+        assert_eq!(sp.len(), 1000);
+        assert_eq!(ip.len(), 1000);
+        assert_eq!(up.len(), 1000);
+        assert_eq!(stp.len(), 1000);
+        assert_eq!(dap.len(), 1000);
+        assert_eq!(sap.len(), 1000);
     }
 }

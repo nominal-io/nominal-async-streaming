@@ -13,39 +13,36 @@ use std::time::UNIX_EPOCH;
 
 use conjure_object::BearerToken;
 use conjure_object::ResourceIdentifier;
-use nominal_api::tonic::io::nominal::scout::api::proto::array_points::ArrayType;
-use nominal_api::tonic::io::nominal::scout::api::proto::points::PointsType;
-use nominal_api::tonic::io::nominal::scout::api::proto::ArrayPoints;
-use nominal_api::tonic::io::nominal::scout::api::proto::Channel;
 use nominal_api::tonic::io::nominal::scout::api::proto::DoubleArrayPoint;
 use nominal_api::tonic::io::nominal::scout::api::proto::DoublePoint;
 use nominal_api::tonic::io::nominal::scout::api::proto::IntegerPoint;
-use nominal_api::tonic::io::nominal::scout::api::proto::Points;
-use nominal_api::tonic::io::nominal::scout::api::proto::Series;
 use nominal_api::tonic::io::nominal::scout::api::proto::StringArrayPoint;
 use nominal_api::tonic::io::nominal::scout::api::proto::StringPoint;
 use nominal_api::tonic::io::nominal::scout::api::proto::StructPoint;
 use nominal_api::tonic::io::nominal::scout::api::proto::Uint64Point;
-use nominal_api::tonic::io::nominal::scout::api::proto::WriteRequestNominal;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use parking_lot::MutexGuard;
 use tracing::debug;
 use tracing::error;
 use tracing::info;
+use tracing::warn;
 
-use crate::client::NominalApiClients;
 use crate::client::PRODUCTION_API_URL;
 use crate::consumer::AvroFileConsumer;
 use crate::consumer::DualWriteRequestConsumer;
 use crate::consumer::ListeningWriteRequestConsumer;
-use crate::consumer::NominalCoreConsumer;
 use crate::consumer::RequestConsumerWithFallback;
 use crate::consumer::WriteRequestConsumer;
+use crate::consumer::grpc::GrpcStreamConsumer;
 use crate::listener::LoggingListener;
 use crate::types::ChannelDescriptor;
+use crate::types::ColumnarPoints;
+use crate::types::ColumnarValues;
 use crate::types::IntoPoints;
 use crate::types::IntoTimestamp;
+use crate::types::WriteRequest;
+use crate::types::WriteSeries;
 
 #[derive(Debug, Clone)]
 pub struct NominalStreamOpts {
@@ -54,6 +51,7 @@ pub struct NominalStreamOpts {
     pub max_buffered_requests: usize,
     pub request_dispatcher_tasks: usize,
     pub base_api_url: String,
+    pub max_reconnect_attempts: u32,
 }
 
 impl Default for NominalStreamOpts {
@@ -64,6 +62,7 @@ impl Default for NominalStreamOpts {
             max_buffered_requests: 4,
             request_dispatcher_tasks: 8,
             base_api_url: PRODUCTION_API_URL.to_string(),
+            max_reconnect_attempts: 2,
         }
     }
 }
@@ -181,41 +180,67 @@ impl NominalDatasetStreamBuilder {
     }
 
     pub fn build(self) -> NominalDatasetStream {
-        let core_consumer = self.core_consumer();
         let file_consumer = self.file_consumer();
         let fallback_consumer = self.fallback_consumer();
 
-        match (core_consumer, file_consumer, fallback_consumer) {
+        match (self.stream_to_core.as_ref(), &file_consumer, &fallback_consumer) {
             (None, None, _) => panic!("nominal dataset stream must either stream to file or core"),
             (Some(_), Some(_), Some(_)) => {
                 panic!("must choose one of stream_to_file and file_fallback when streaming to core")
             }
-            (Some(core), None, None) => self.into_stream(core),
-            (Some(core), None, Some(fallback)) => {
-                self.into_stream(RequestConsumerWithFallback::new(core, fallback))
+            _ => {}
+        }
+
+        if let Some((bearer_token, dataset, handle)) = self.stream_to_core.clone() {
+            let unflushed_points = Arc::new(AtomicUsize::new(0));
+            match (file_consumer, fallback_consumer) {
+                (None, None) => {
+                    let core = GrpcStreamConsumer::new(
+                        self.opts.base_api_url.as_str(),
+                        bearer_token.as_str().to_string(),
+                        dataset.to_string(),
+                        Arc::clone(&unflushed_points),
+                        handle,
+                        (),
+                        self.opts.max_reconnect_attempts,
+                    );
+                    self.into_stream_shared(core, unflushed_points)
+                }
+                (None, Some(fallback)) => {
+                    let core = GrpcStreamConsumer::new(
+                        self.opts.base_api_url.as_str(),
+                        bearer_token.as_str().to_string(),
+                        dataset.to_string(),
+                        Arc::clone(&unflushed_points),
+                        handle,
+                        fallback,
+                        self.opts.max_reconnect_attempts,
+                    );
+                    self.into_stream_shared(core, unflushed_points)
+                }
+                (Some(file), None) => {
+                    let core = GrpcStreamConsumer::new(
+                        self.opts.base_api_url.as_str(),
+                        bearer_token.as_str().to_string(),
+                        dataset.to_string(),
+                        Arc::clone(&unflushed_points),
+                        handle,
+                        (),
+                        self.opts.max_reconnect_attempts,
+                    );
+                    self.into_stream_shared(DualWriteRequestConsumer::new(core, file), unflushed_points)
+                }
+                (Some(_), Some(_)) => unreachable!(),
             }
-            (None, Some(file), None) => self.into_stream(file),
-            (None, Some(file), Some(fallback)) => {
-                // todo: should this even be supported?
-                self.into_stream(RequestConsumerWithFallback::new(file, fallback))
-            }
-            (Some(core), Some(file), None) => {
-                self.into_stream(DualWriteRequestConsumer::new(core, file))
+        } else {
+            match (file_consumer, fallback_consumer) {
+                (Some(file), None) => self.into_stream(file),
+                (Some(file), Some(fallback)) => {
+                    self.into_stream(RequestConsumerWithFallback::new(file, fallback))
+                }
+                _ => unreachable!(),
             }
         }
-    }
-
-    fn core_consumer(&self) -> Option<NominalCoreConsumer<BearerToken>> {
-        self.stream_to_core
-            .as_ref()
-            .map(|(auth_provider, dataset, handle)| {
-                NominalCoreConsumer::new(
-                    NominalApiClients::from_uri(self.opts.base_api_url.as_str()),
-                    handle.clone(),
-                    auth_provider.clone(),
-                    dataset.clone(),
-                )
-            })
     }
 
     fn dataset_rid(&self) -> Option<ResourceIdentifier> {
@@ -235,10 +260,19 @@ impl NominalDatasetStreamBuilder {
     }
 
     fn into_stream<C: WriteRequestConsumer + 'static>(self, consumer: C) -> NominalDatasetStream {
+        let unflushed_points = Arc::new(AtomicUsize::new(0));
+        self.into_stream_shared(consumer, unflushed_points)
+    }
+
+    fn into_stream_shared<C: WriteRequestConsumer + 'static>(
+        self,
+        consumer: C,
+        unflushed_points: Arc<AtomicUsize>,
+    ) -> NominalDatasetStream {
         let mut listeners = self.listeners;
         listeners.push(Arc::new(LoggingListener));
         let listening_consumer = ListeningWriteRequestConsumer::new(consumer, listeners);
-        NominalDatasetStream::new_with_consumer(listening_consumer, self.opts)
+        NominalDatasetStream::new_with_consumer_shared(listening_consumer, self.opts, unflushed_points)
     }
 }
 
@@ -279,14 +313,21 @@ impl NominalDatasetStream {
         consumer: C,
         opts: NominalStreamOpts,
     ) -> Self {
+        Self::new_with_consumer_shared(consumer, opts, Arc::new(AtomicUsize::new(0)))
+    }
+
+    pub fn new_with_consumer_shared<C: WriteRequestConsumer + 'static>(
+        consumer: C,
+        opts: NominalStreamOpts,
+        unflushed_points: Arc<AtomicUsize>,
+    ) -> Self {
         let primary_buffer = Arc::new(SeriesBuffer::new(opts.max_points_per_record));
         let secondary_buffer = Arc::new(SeriesBuffer::new(opts.max_points_per_record));
 
         let (request_tx, request_rx) =
-            crossbeam_channel::bounded::<(WriteRequestNominal, usize)>(opts.max_buffered_requests);
+            crossbeam_channel::bounded::<(WriteRequest, usize)>(opts.max_buffered_requests);
 
         let running = Arc::new(AtomicBool::new(true));
-        let unflushed_points = Arc::new(AtomicUsize::new(0));
 
         #[cfg(feature = "instrument")]
         let batch_processor_ns = Arc::new(AtomicU64::new(0));
@@ -428,8 +469,8 @@ impl NominalDatasetStream {
     }
 
     pub fn enqueue(&self, channel_descriptor: &ChannelDescriptor, new_points: impl IntoPoints) {
-        let new_points = new_points.into_points();
-        let new_count = points_len(&new_points);
+        let new_points = new_points.into_columnar();
+        let new_count = new_points.timestamps_ns.len();
 
         self.when_capacity(new_count, |mut sb| {
             sb.extend(channel_descriptor, new_points)
@@ -628,7 +669,7 @@ impl NominalStringArrayWriter<'_> {
 }
 
 struct SeriesBuffer {
-    points: Mutex<HashMap<ChannelDescriptor, PointsType>>,
+    points: Mutex<HashMap<ChannelDescriptor, ColumnarPoints>>,
     /// The total number of data points in the buffer.
     ///
     /// To ensure that `count` stays in sync with the contents of the `HashMap`,
@@ -640,138 +681,30 @@ struct SeriesBuffer {
 }
 
 struct SeriesBufferGuard<'sb> {
-    sb: MutexGuard<'sb, HashMap<ChannelDescriptor, PointsType>>,
+    sb: MutexGuard<'sb, HashMap<ChannelDescriptor, ColumnarPoints>>,
     count: &'sb AtomicUsize,
 }
 
 impl SeriesBufferGuard<'_> {
     fn extend(&mut self, channel_descriptor: &ChannelDescriptor, points: impl IntoPoints) {
-        let points = points.into_points();
-        let new_point_count = points_len(&points);
-
-        if !self.sb.contains_key(channel_descriptor) {
-            self.sb.insert(channel_descriptor.clone(), points);
-        } else {
-            match (self.sb.get_mut(channel_descriptor).unwrap(), points) {
-                (PointsType::DoublePoints(existing), PointsType::DoublePoints(new)) => {
-                    existing.points.extend(new.points)
-                }
-                (PointsType::StringPoints(existing), PointsType::StringPoints(new)) => {
-                    existing.points.extend(new.points)
-                }
-                (PointsType::IntegerPoints(existing), PointsType::IntegerPoints(new)) => {
-                    existing.points.extend(new.points)
-                }
-                (
-                    PointsType::ArrayPoints(ArrayPoints {
-                        array_type: Some(ArrayType::DoubleArrayPoints(existing)),
-                    }),
-                    PointsType::ArrayPoints(ArrayPoints {
-                        array_type: Some(ArrayType::DoubleArrayPoints(new)),
-                    }),
-                ) => existing.points.extend(new.points),
-                (PointsType::Uint64Points(existing), PointsType::Uint64Points(new)) => {
-                    existing.points.extend(new.points)
-                }
-                (
-                    PointsType::ArrayPoints(ArrayPoints {
-                        array_type: Some(ArrayType::StringArrayPoints(existing)),
-                    }),
-                    PointsType::ArrayPoints(ArrayPoints {
-                        array_type: Some(ArrayType::StringArrayPoints(new)),
-                    }),
-                ) => existing.points.extend(new.points),
-                (
-                    PointsType::ArrayPoints(ArrayPoints { array_type: None }),
-                    PointsType::ArrayPoints(ArrayPoints { array_type: None }),
-                ) => {}
-                (PointsType::StructPoints(existing), PointsType::StructPoints(new)) => {
-                    existing.points.extend(new.points);
-                }
-                // this is hideous, but exhaustive matching is good to avoid future errors
-                (
-                    PointsType::DoublePoints(_),
-                    PointsType::IntegerPoints(_)
-                    | PointsType::Uint64Points(_)
-                    | PointsType::StringPoints(_)
-                    | PointsType::ArrayPoints(_)
-                    | PointsType::StructPoints(_),
-                )
-                | (
-                    PointsType::StringPoints(_),
-                    PointsType::DoublePoints(_)
-                    | PointsType::IntegerPoints(_)
-                    | PointsType::Uint64Points(_)
-                    | PointsType::ArrayPoints(_)
-                    | PointsType::StructPoints(_),
-                )
-                | (
-                    PointsType::IntegerPoints(_),
-                    PointsType::DoublePoints(_)
-                    | PointsType::Uint64Points(_)
-                    | PointsType::StringPoints(_)
-                    | PointsType::ArrayPoints(_)
-                    | PointsType::StructPoints(_),
-                )
-                | (
-                    PointsType::ArrayPoints(_),
-                    PointsType::DoublePoints(_)
-                    | PointsType::Uint64Points(_)
-                    | PointsType::StringPoints(_)
-                    | PointsType::IntegerPoints(_)
-                    | PointsType::StructPoints(_),
-                )
-                | (
-                    PointsType::ArrayPoints(ArrayPoints {
-                        array_type: Some(_),
-                    }),
-                    PointsType::ArrayPoints(ArrayPoints { array_type: None }),
-                )
-                | (
-                    PointsType::ArrayPoints(ArrayPoints { array_type: None }),
-                    PointsType::ArrayPoints(ArrayPoints {
-                        array_type: Some(_),
-                    }),
-                )
-                | (
-                    PointsType::ArrayPoints(ArrayPoints {
-                        array_type: Some(ArrayType::DoubleArrayPoints(_)),
-                    }),
-                    PointsType::ArrayPoints(ArrayPoints {
-                        array_type: Some(ArrayType::StringArrayPoints(_)),
-                    }),
-                )
-                | (
-                    PointsType::ArrayPoints(ArrayPoints {
-                        array_type: Some(ArrayType::StringArrayPoints(_)),
-                    }),
-                    PointsType::ArrayPoints(ArrayPoints {
-                        array_type: Some(ArrayType::DoubleArrayPoints(_)),
-                    }),
-                )
-                | (
-                    PointsType::Uint64Points(_),
-                    PointsType::IntegerPoints(_)
-                    | PointsType::StringPoints(_)
-                    | PointsType::DoublePoints(_)
-                    | PointsType::ArrayPoints(_)
-                    | PointsType::StructPoints(_),
-                )
-                | (
-                    PointsType::StructPoints(_),
-                    PointsType::DoublePoints(_)
-                    | PointsType::Uint64Points(_)
-                    | PointsType::StringPoints(_)
-                    | PointsType::IntegerPoints(_)
-                    | PointsType::ArrayPoints(_),
-                ) => {
-                    // todo: improve error
-                    panic!("mismatched types");
-                }
+        let new = points.into_columnar();
+        let n = new.timestamps_ns.len();
+        if let Some(existing) = self.sb.get_mut(channel_descriptor) {
+            existing.timestamps_ns.extend(new.timestamps_ns);
+            match (&mut existing.values, new.values) {
+                (ColumnarValues::Doubles(e), ColumnarValues::Doubles(n)) => e.extend(n),
+                (ColumnarValues::Strings(e), ColumnarValues::Strings(n)) => e.extend(n),
+                (ColumnarValues::Integers(e), ColumnarValues::Integers(n)) => e.extend(n),
+                (ColumnarValues::Uint64s(e), ColumnarValues::Uint64s(n)) => e.extend(n),
+                (ColumnarValues::Structs(e), ColumnarValues::Structs(n)) => e.extend(n),
+                (ColumnarValues::DoubleArrays(e), ColumnarValues::DoubleArrays(n)) => e.extend(n),
+                (ColumnarValues::StringArrays(e), ColumnarValues::StringArrays(n)) => e.extend(n),
+                _ => {} // type mismatch: discard new points
             }
+        } else {
+            self.sb.insert(channel_descriptor.clone(), new);
         }
-
-        self.count.fetch_add(new_point_count, Ordering::Release);
+        self.count.fetch_add(n, Ordering::Relaxed);
     }
 }
 
@@ -816,7 +749,7 @@ impl SeriesBuffer {
         }
     }
 
-    fn take(&self) -> (usize, Vec<Series>) {
+    fn take(&self) -> (usize, Vec<WriteSeries>) {
         let mut points = self.lock();
         self.flush_time.store(
             UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64,
@@ -825,18 +758,10 @@ impl SeriesBuffer {
         let result = points
             .sb
             .drain()
-            .map(|(ChannelDescriptor { name, tags }, points)| {
-                let channel = Channel { name };
-                let points_obj = Points {
-                    points_type: Some(points),
-                };
-                Series {
-                    channel: Some(channel),
-                    tags: tags
-                        .map(|tags| tags.into_iter().collect())
-                        .unwrap_or_default(),
-                    points: Some(points_obj),
-                }
+            .map(|(ChannelDescriptor { name, tags }, columnar)| WriteSeries {
+                channel: name,
+                tags: tags.map(|t| t.into_iter().collect()).unwrap_or_default(),
+                points: columnar,
             })
             .collect();
         let result_count = points
@@ -877,7 +802,7 @@ impl SeriesBuffer {
 fn batch_processor(
     running: Arc<AtomicBool>,
     points_buffer: Arc<SeriesBuffer>,
-    request_chan: crossbeam_channel::Sender<(WriteRequestNominal, usize)>,
+    request_chan: crossbeam_channel::Sender<(WriteRequest, usize)>,
     max_request_delay: Duration,
     #[cfg(feature = "instrument")] bp_ns: Arc<AtomicU64>,
 ) {
@@ -904,10 +829,7 @@ fn batch_processor(
             debug!("notified one waiting thread after clearing points buffer");
         }
 
-        let write_request = WriteRequestNominal {
-            series,
-            session_name: None,
-        };
+        let write_request = WriteRequest { series };
 
         if request_chan.is_full() {
             debug!("ready to queue request but request channel is full");
@@ -934,9 +856,14 @@ impl Drop for NominalDatasetStream {
         self.running.store(false, Ordering::Release);
         self.primary_handle.thread().unpark();
         self.secondary_handle.thread().unpark();
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let count = self.unflushed_points.load(Ordering::Acquire);
             if count == 0 {
+                break;
+            }
+            if Instant::now() >= deadline {
+                warn!("drop timed out with {count} unflushed points");
                 break;
             }
             debug!(
@@ -950,7 +877,7 @@ impl Drop for NominalDatasetStream {
 fn request_dispatcher<C: WriteRequestConsumer + 'static>(
     running: Arc<AtomicBool>,
     unflushed_points: Arc<AtomicUsize>,
-    request_rx: crossbeam_channel::Receiver<(WriteRequestNominal, usize)>,
+    request_rx: crossbeam_channel::Receiver<(WriteRequest, usize)>,
     consumer: Arc<C>,
     #[cfg(feature = "instrument")] disp_ns: Arc<AtomicU64>,
 ) {
@@ -960,7 +887,9 @@ fn request_dispatcher<C: WriteRequestConsumer + 'static>(
             Ok((request, point_count)) => {
                 debug!("received writerequest from channel");
                 let req_start = Instant::now();
-                match consumer.consume(&request) {
+                // Arc created here so alloc and free are both on this dispatcher thread,
+                // avoiding cross-thread deallocation overhead.
+                match consumer.consume(Arc::new(request)) {
                     Ok(_) => {
                         let time = req_start.elapsed().as_millis();
                         debug!("request of {} points sent in {} ms", point_count, time);
@@ -972,7 +901,9 @@ fn request_dispatcher<C: WriteRequestConsumer + 'static>(
                 }
                 #[cfg(feature = "instrument")]
                 disp_ns.fetch_add(req_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                unflushed_points.fetch_sub(point_count, Ordering::Release);
+                if !consumer.manages_unflushed_points() {
+                    unflushed_points.fetch_sub(point_count, Ordering::Release);
+                }
 
                 if unflushed_points.load(Ordering::Acquire) == 0 && !running.load(Ordering::Acquire)
                 {
@@ -992,19 +923,4 @@ fn request_dispatcher<C: WriteRequestConsumer + 'static>(
         "request dispatcher thread exiting. total request time: {}",
         total_request_time
     );
-}
-
-fn points_len(points_type: &PointsType) -> usize {
-    match points_type {
-        PointsType::DoublePoints(points) => points.points.len(),
-        PointsType::StringPoints(points) => points.points.len(),
-        PointsType::IntegerPoints(points) => points.points.len(),
-        PointsType::Uint64Points(points) => points.points.len(),
-        PointsType::ArrayPoints(points) => match &points.array_type {
-            Some(ArrayType::DoubleArrayPoints(points)) => points.points.len(),
-            Some(ArrayType::StringArrayPoints(points)) => points.points.len(),
-            None => 0,
-        },
-        PointsType::StructPoints(points) => points.points.len(),
-    }
 }

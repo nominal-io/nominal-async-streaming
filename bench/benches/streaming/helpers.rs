@@ -1,13 +1,17 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
 use conjure_object::BearerToken;
 use conjure_object::ResourceIdentifier;
-use nominal_async_streaming::client::NominalApiClients;
-use nominal_async_streaming::consumer::NominalCoreConsumer;
+use nominal_async_streaming::consumer::ConsumerResult;
+use nominal_async_streaming::consumer::WriteRequestConsumer;
+use nominal_async_streaming::consumer::grpc::GrpcStreamConsumer;
 use nominal_async_streaming::prelude::*;
 use nominal_async_streaming::stream::NominalDatasetStream;
 use nominal_async_streaming::stream::NominalStreamOpts;
+use nominal_async_streaming::types::WriteRequest;
 
 pub fn make_double_points(n: usize, enqueue_ns: u64) -> Vec<DoublePoint> {
     let now_ns = UNIX_EPOCH.elapsed().unwrap().as_nanos() as i64;
@@ -29,16 +33,67 @@ pub fn make_double_points(n: usize, enqueue_ns: u64) -> Vec<DoublePoint> {
         .collect()
 }
 
+pub fn make_columnar_doubles(n: usize, enqueue_ns: u64) -> (Vec<i64>, Vec<f64>) {
+    let now_ns = UNIX_EPOCH.elapsed().unwrap().as_nanos() as i64;
+    let timestamps_ns: Vec<i64> = (0..n)
+        .map(|i| if i == 0 { enqueue_ns as i64 } else { now_ns + i as i64 })
+        .collect();
+    let values: Vec<f64> = (0..n).map(|i| i as f64).collect();
+    (timestamps_ns, values)
+}
+
+/// A fallback consumer that logs the point count and discards the data.
+/// Used in benchmarks to measure the overhead of the fallback path without
+/// consuming disk space.
+#[derive(Debug, Clone)]
+pub struct LoggingFallback;
+
+impl WriteRequestConsumer for LoggingFallback {
+    fn consume(&self, request: Arc<WriteRequest>) -> ConsumerResult<()> {
+        let total: usize = request.series.iter().map(|s| s.points.timestamps_ns.len()).sum();
+        tracing::warn!("grpc fallback: dropped {total} points");
+        Ok(())
+    }
+}
+
 pub fn make_stream(
-    clients: NominalApiClients,
     rt: &tokio::runtime::Handle,
     token: &str,
     dataset_rid: &str,
+    endpoint: &str,
 ) -> NominalDatasetStream {
-    let token = BearerToken::new(token).unwrap();
-    let dataset_rid = ResourceIdentifier::new(dataset_rid).unwrap();
-    let consumer = NominalCoreConsumer::new(clients, rt.clone(), token, dataset_rid);
-    NominalDatasetStream::new_with_consumer(consumer, NominalStreamOpts::default())
+    let opts = NominalStreamOpts::default();
+    let unflushed_points = Arc::new(AtomicUsize::new(0));
+    let consumer = GrpcStreamConsumer::new(
+        endpoint,
+        token,
+        dataset_rid,
+        Arc::clone(&unflushed_points),
+        rt.clone(),
+        (),
+        opts.max_reconnect_attempts,
+    );
+    NominalDatasetStream::new_with_consumer_shared(consumer, opts, unflushed_points)
+}
+
+pub fn make_stream_with_fallback(
+    rt: &tokio::runtime::Handle,
+    token: &str,
+    dataset_rid: &str,
+    endpoint: &str,
+) -> NominalDatasetStream {
+    let opts = NominalStreamOpts::default();
+    let unflushed_points = Arc::new(AtomicUsize::new(0));
+    let consumer = GrpcStreamConsumer::new(
+        endpoint,
+        token,
+        dataset_rid,
+        Arc::clone(&unflushed_points),
+        rt.clone(),
+        LoggingFallback,
+        opts.max_reconnect_attempts,
+    );
+    NominalDatasetStream::new_with_consumer_shared(consumer, opts, unflushed_points)
 }
 
 pub fn run_session(
@@ -50,7 +105,7 @@ pub fn run_session(
 ) {
     for i in 0..n_enqueues {
         let enqueue_ns = UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64;
-        stream.enqueue(cd, make_double_points(pts_per, enqueue_ns));
+        stream.enqueue(cd, make_columnar_doubles(pts_per, enqueue_ns));
         if delay_ms > 0 && i % 5 != 0 && i + 1 < n_enqueues {
             std::thread::sleep(Duration::from_millis(delay_ms));
         }

@@ -8,26 +8,16 @@ use std::sync::LazyLock;
 use apache_avro::types::Record;
 use apache_avro::types::Value;
 use conjure_object::ResourceIdentifier;
-use nominal_api::tonic::google::protobuf::Timestamp;
-use nominal_api::tonic::io::nominal::scout::api::proto::array_points::ArrayType;
-use nominal_api::tonic::io::nominal::scout::api::proto::points::PointsType;
-use nominal_api::tonic::io::nominal::scout::api::proto::ArrayPoints;
-use nominal_api::tonic::io::nominal::scout::api::proto::DoublePoints;
-use nominal_api::tonic::io::nominal::scout::api::proto::IntegerPoints;
-use nominal_api::tonic::io::nominal::scout::api::proto::Points;
-use nominal_api::tonic::io::nominal::scout::api::proto::Series;
-use nominal_api::tonic::io::nominal::scout::api::proto::StringPoints;
-use nominal_api::tonic::io::nominal::scout::api::proto::StructPoints;
-use nominal_api::tonic::io::nominal::scout::api::proto::Uint64Points;
-use nominal_api::tonic::io::nominal::scout::api::proto::WriteRequestNominal;
 use parking_lot::Mutex;
-use prost::Message;
 use tracing::warn;
 
-use crate::client::NominalApiClients;
-use crate::client::{self};
 use crate::listener::NominalStreamListener;
-use crate::types::AuthProvider;
+use crate::types::ColumnarPoints;
+use crate::types::ColumnarValues;
+use crate::types::WriteRequest;
+use crate::types::WriteSeries;
+
+pub mod grpc;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConsumerError {
@@ -46,57 +36,12 @@ pub enum ConsumerError {
 pub type ConsumerResult<T> = Result<T, ConsumerError>;
 
 pub trait WriteRequestConsumer: Send + Sync + Debug {
-    fn consume(&self, request: &WriteRequestNominal) -> ConsumerResult<()>;
-}
+    fn consume(&self, request: Arc<WriteRequest>) -> ConsumerResult<()>;
 
-#[derive(Clone)]
-pub struct NominalCoreConsumer<A: AuthProvider> {
-    client: NominalApiClients,
-    handle: tokio::runtime::Handle,
-    auth_provider: A,
-    data_source_rid: ResourceIdentifier,
-}
-
-impl<A: AuthProvider> NominalCoreConsumer<A> {
-    pub fn new(
-        client: NominalApiClients,
-        handle: tokio::runtime::Handle,
-        auth_provider: A,
-        data_source_rid: ResourceIdentifier,
-    ) -> Self {
-        Self {
-            client,
-            handle,
-            auth_provider,
-            data_source_rid,
-        }
-    }
-}
-
-impl<T: AuthProvider> Debug for NominalCoreConsumer<T> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NominalCoreConsumer")
-            .field("client", &self.client)
-            .field("data_source_rid", &self.data_source_rid)
-            .finish()
-    }
-}
-
-impl<T: AuthProvider + 'static> WriteRequestConsumer for NominalCoreConsumer<T> {
-    fn consume(&self, request: &WriteRequestNominal) -> ConsumerResult<()> {
-        let token = self
-            .auth_provider
-            .token()
-            .ok_or(ConsumerError::MissingTokenError)?;
-        let write_request =
-            client::encode_request(request.encode_to_vec(), &token, &self.data_source_rid)?;
-        self.handle.block_on(async {
-            self.client
-                .send(write_request)
-                .await
-                .map_err(|e| ConsumerError::RequestError(format!("{e:?}")))
-        })?;
-        Ok(())
+    /// Returns `true` if this consumer decrements `unflushed_points` itself (via async ack).
+    /// When `true`, the dispatcher skips its own `unflushed_points.fetch_sub()`.
+    fn manages_unflushed_points(&self) -> bool {
+        false
     }
 }
 
@@ -228,25 +173,15 @@ impl AvroFileConsumer {
         })
     }
 
-    fn append_series(&self, series: &[Series]) -> ConsumerResult<()> {
+    fn append_series(&self, series: &[WriteSeries]) -> ConsumerResult<()> {
         let mut records: Vec<Record> = Vec::new();
-        for series in series {
-            let (timestamps, values) = points_to_avro(series.points.as_ref());
-
+        for s in series {
+            let (timestamps, values) = columnar_to_avro(&s.points);
             let mut record = Record::new(&CORE_AVRO_SCHEMA).expect("Failed to create Avro record");
-
-            record.put(
-                "channel",
-                series
-                    .channel
-                    .as_ref()
-                    .map(|c| c.name.clone())
-                    .unwrap_or("values".to_string()),
-            );
+            record.put("channel", s.channel.clone());
             record.put("timestamps", Value::Array(timestamps));
             record.put("values", Value::Array(values));
-            record.put("tags", series.tags.clone());
-
+            record.put("tags", s.tags.clone());
             records.push(record);
         }
 
@@ -259,107 +194,73 @@ impl AvroFileConsumer {
     }
 }
 
-fn points_to_avro(points: Option<&Points>) -> (Vec<Value>, Vec<Value>) {
-    let Some(Points {
-        points_type: Some(points),
-    }) = points
-    else {
-        return (Vec::new(), Vec::new());
+fn columnar_to_avro(points: &ColumnarPoints) -> (Vec<Value>, Vec<Value>) {
+    let timestamps = points
+        .timestamps_ns
+        .iter()
+        .map(|&ns| Value::Long(ns))
+        .collect();
+    let values = match &points.values {
+        ColumnarValues::Doubles(v) => v
+            .iter()
+            .map(|&d| Value::Union(0, Box::new(Value::Double(d))))
+            .collect(),
+        ColumnarValues::Strings(v) => v
+            .iter()
+            .map(|s| Value::Union(1, Box::new(Value::String(s.clone()))))
+            .collect(),
+        ColumnarValues::Integers(v) => v
+            .iter()
+            .map(|&i| Value::Union(2, Box::new(Value::Long(i))))
+            .collect(),
+        ColumnarValues::DoubleArrays(v) => v
+            .iter()
+            .map(|arr| {
+                let items: Vec<Value> = arr.iter().map(|&d| Value::Double(d)).collect();
+                Value::Union(
+                    3,
+                    Box::new(Value::Record(vec![(
+                        "items".to_string(),
+                        Value::Array(items),
+                    )])),
+                )
+            })
+            .collect(),
+        ColumnarValues::StringArrays(v) => v
+            .iter()
+            .map(|arr| {
+                let items: Vec<Value> = arr.iter().map(|s| Value::String(s.clone())).collect();
+                Value::Union(
+                    4,
+                    Box::new(Value::Record(vec![(
+                        "items".to_string(),
+                        Value::Array(items),
+                    )])),
+                )
+            })
+            .collect(),
+        ColumnarValues::Structs(v) => v
+            .iter()
+            .map(|s| {
+                Value::Union(
+                    5,
+                    Box::new(Value::Record(vec![(
+                        "json".to_string(),
+                        Value::String(s.clone()),
+                    )])),
+                )
+            })
+            .collect(),
+        ColumnarValues::Uint64s(v) => v
+            .iter()
+            .map(|&u| Value::Union(2, Box::new(Value::Long(u as i64))))
+            .collect(),
     };
-
-    match points {
-        PointsType::DoublePoints(DoublePoints { points }) => points
-            .iter()
-            .map(|point| {
-                (
-                    convert_timestamp_to_nanoseconds(point.timestamp.unwrap()),
-                    Value::Union(0, Box::new(Value::Double(point.value))),
-                )
-            })
-            .collect(),
-        PointsType::StringPoints(StringPoints { points }) => points
-            .iter()
-            .map(|point| {
-                (
-                    convert_timestamp_to_nanoseconds(point.timestamp.unwrap()),
-                    Value::Union(1, Box::new(Value::String(point.value.clone()))),
-                )
-            })
-            .collect(),
-        PointsType::IntegerPoints(IntegerPoints { points }) => points
-            .iter()
-            .map(|point| {
-                (
-                    convert_timestamp_to_nanoseconds(point.timestamp.unwrap()),
-                    Value::Union(2, Box::new(Value::Long(point.value))),
-                )
-            })
-            .collect(),
-        PointsType::ArrayPoints(ArrayPoints { array_type }) => match array_type {
-            Some(ArrayType::DoubleArrayPoints(points)) => points
-                .points
-                .iter()
-                .map(|point| {
-                    let array_values: Vec<Value> =
-                        point.value.iter().map(|v| Value::Double(*v)).collect();
-                    let record =
-                        Value::Record(vec![("items".to_string(), Value::Array(array_values))]);
-                    (
-                        convert_timestamp_to_nanoseconds(point.timestamp.unwrap()),
-                        Value::Union(3, Box::new(record)),
-                    )
-                })
-                .collect(),
-            Some(ArrayType::StringArrayPoints(points)) => points
-                .points
-                .iter()
-                .map(|point| {
-                    let array_values: Vec<Value> = point
-                        .value
-                        .iter()
-                        .map(|v| Value::String(v.clone()))
-                        .collect();
-                    let record =
-                        Value::Record(vec![("items".to_string(), Value::Array(array_values))]);
-                    (
-                        convert_timestamp_to_nanoseconds(point.timestamp.unwrap()),
-                        Value::Union(4, Box::new(record)),
-                    )
-                })
-                .collect(),
-            None => (Vec::new(), Vec::new()),
-        },
-        PointsType::StructPoints(StructPoints { points }) => points
-            .iter()
-            .map(|point| {
-                let record = Value::Record(vec![(
-                    "json".to_string(),
-                    Value::String(point.json_string.clone()),
-                )]);
-                (
-                    convert_timestamp_to_nanoseconds(point.timestamp.unwrap()),
-                    Value::Union(5, Box::new(record)),
-                )
-            })
-            .collect(),
-        PointsType::Uint64Points(Uint64Points { points }) => points
-            .iter()
-            .map(|point| {
-                (
-                    convert_timestamp_to_nanoseconds(point.timestamp.unwrap()),
-                    Value::Union(2, Box::new(Value::Long(point.value as i64))),
-                )
-            })
-            .collect(),
-    }
-}
-
-fn convert_timestamp_to_nanoseconds(timestamp: Timestamp) -> Value {
-    Value::Long(timestamp.seconds * 1_000_000_000 + timestamp.nanos as i64)
+    (timestamps, values)
 }
 
 impl WriteRequestConsumer for AvroFileConsumer {
-    fn consume(&self, request: &WriteRequestNominal) -> ConsumerResult<()> {
+    fn consume(&self, request: Arc<WriteRequest>) -> ConsumerResult<()> {
         self.append_series(&request.series)?;
         Ok(())
     }
@@ -442,8 +343,8 @@ where
     P: WriteRequestConsumer + Send + Sync,
     S: WriteRequestConsumer + Send + Sync,
 {
-    fn consume(&self, request: &WriteRequestNominal) -> ConsumerResult<()> {
-        let primary_result = self.primary.consume(request);
+    fn consume(&self, request: Arc<WriteRequest>) -> ConsumerResult<()> {
+        let primary_result = self.primary.consume(Arc::clone(&request));
         let secondary_result = self.secondary.consume(request);
         if let Err(e) = &primary_result {
             warn!("Sending request to primary consumer failed: {:?}", e);
@@ -462,16 +363,15 @@ where
     P: WriteRequestConsumer + Send + Sync,
     F: WriteRequestConsumer + Send + Sync,
 {
-    fn consume(&self, request: &WriteRequestNominal) -> ConsumerResult<()> {
-        if let Err(e) = self.primary.consume(request) {
+    fn consume(&self, request: Arc<WriteRequest>) -> ConsumerResult<()> {
+        if let Err(e) = self.primary.consume(Arc::clone(&request)) {
             warn!("Sending request to primary consumer failed. Attempting fallback.");
-            let fallback_result = self.fallback.consume(request);
             // we want to notify the caller about the missing token error as it is a user error
             // todo: get rid of this once we figure out why the auth handle blocks in connect
             if let ConsumerError::MissingTokenError = e {
                 return Err(ConsumerError::MissingTokenError);
             }
-            return fallback_result;
+            return self.fallback.consume(request);
         }
         Ok(())
     }
@@ -502,17 +402,21 @@ impl<C> WriteRequestConsumer for ListeningWriteRequestConsumer<C>
 where
     C: WriteRequestConsumer + Send + Sync,
 {
-    fn consume(&self, request: &WriteRequestNominal) -> ConsumerResult<()> {
-        match self.consumer.consume(request) {
+    fn consume(&self, request: Arc<WriteRequest>) -> ConsumerResult<()> {
+        match self.consumer.consume(Arc::clone(&request)) {
             Ok(_) => {
-                self.listeners.on_success(request);
+                self.listeners.on_success(&request);
                 Ok(())
             }
             Err(e) => {
-                self.listeners.on_error(&e, request);
+                self.listeners.on_error(&e, &request);
                 Err(e)
             }
         }
+    }
+
+    fn manages_unflushed_points(&self) -> bool {
+        self.consumer.manages_unflushed_points()
     }
 }
 
@@ -521,194 +425,107 @@ mod tests {
     use std::collections::HashMap;
 
     use apache_avro::Reader;
-    use nominal_api::tonic::google::protobuf::Timestamp;
-    use nominal_api::tonic::io::nominal::scout::api::proto::array_points::ArrayType;
-    use nominal_api::tonic::io::nominal::scout::api::proto::Channel;
-    use nominal_api::tonic::io::nominal::scout::api::proto::DoubleArrayPoint;
-    use nominal_api::tonic::io::nominal::scout::api::proto::StringArrayPoint;
     use tempfile::NamedTempFile;
 
     use super::*;
 
-    fn make_timestamp(secs: i64, nanos: i32) -> Option<Timestamp> {
-        Some(Timestamp {
-            seconds: secs,
-            nanos,
-        })
+    fn make_write_request(series: Vec<WriteSeries>) -> WriteRequest {
+        WriteRequest { series }
     }
 
-    fn make_series(name: &str, points: Points) -> Series {
-        Series {
-            channel: Some(Channel {
-                name: name.to_string(),
-            }),
+    fn make_series(name: &str, points: ColumnarPoints) -> WriteSeries {
+        WriteSeries {
+            channel: name.to_string(),
             tags: HashMap::new(),
-            points: Some(points),
+            points,
         }
     }
 
     #[test]
     fn test_avro_file_with_all_value_types() {
         let tmp_file = NamedTempFile::new().unwrap();
-        let path: PathBuf = tmp_file.path().to_path_buf();
+        let path: std::path::PathBuf = tmp_file.path().to_path_buf();
 
         // Create consumer and write all types
         {
             let consumer = AvroFileConsumer::new_with_full_path(&path, true, None).unwrap();
 
-            // Create series with each type
             let double_series = make_series(
                 "doubles",
-                Points {
-                    points_type: Some(PointsType::DoublePoints(DoublePoints {
-                        points: vec![
-                            nominal_api::tonic::io::nominal::scout::api::proto::DoublePoint {
-                                timestamp: make_timestamp(1000, 0),
-                                value: 1.5,
-                            },
-                            nominal_api::tonic::io::nominal::scout::api::proto::DoublePoint {
-                                timestamp: make_timestamp(1001, 0),
-                                value: 2.5,
-                            },
-                        ],
-                    })),
+                ColumnarPoints {
+                    timestamps_ns: vec![1000_000_000_000, 1001_000_000_000],
+                    values: ColumnarValues::Doubles(vec![1.5, 2.5]),
                 },
             );
 
             let long_series = make_series(
                 "longs",
-                Points {
-                    points_type: Some(PointsType::IntegerPoints(IntegerPoints {
-                        points: vec![
-                            nominal_api::tonic::io::nominal::scout::api::proto::IntegerPoint {
-                                timestamp: make_timestamp(1000, 0),
-                                value: 42,
-                            },
-                            nominal_api::tonic::io::nominal::scout::api::proto::IntegerPoint {
-                                timestamp: make_timestamp(1001, 0),
-                                value: -100,
-                            },
-                        ],
-                    })),
+                ColumnarPoints {
+                    timestamps_ns: vec![1000_000_000_000, 1001_000_000_000],
+                    values: ColumnarValues::Integers(vec![42, -100]),
                 },
             );
 
             let string_series = make_series(
                 "strings",
-                Points {
-                    points_type: Some(PointsType::StringPoints(StringPoints {
-                        points: vec![
-                            nominal_api::tonic::io::nominal::scout::api::proto::StringPoint {
-                                timestamp: make_timestamp(1000, 0),
-                                value: "hello".to_string(),
-                            },
-                            nominal_api::tonic::io::nominal::scout::api::proto::StringPoint {
-                                timestamp: make_timestamp(1001, 0),
-                                value: "world".to_string(),
-                            },
-                        ],
-                    })),
+                ColumnarPoints {
+                    timestamps_ns: vec![1000_000_000_000, 1001_000_000_000],
+                    values: ColumnarValues::Strings(vec!["hello".to_string(), "world".to_string()]),
                 },
             );
 
             let double_array_series = make_series(
                 "double_arrays",
-                Points {
-                    points_type: Some(PointsType::ArrayPoints(ArrayPoints {
-                        array_type: Some(ArrayType::DoubleArrayPoints(
-                            nominal_api::tonic::io::nominal::scout::api::proto::DoubleArrayPoints {
-                                points: vec![
-                                    DoubleArrayPoint {
-                                        timestamp: make_timestamp(1000, 0),
-                                        value: vec![1.0, 2.0, 3.0],
-                                    },
-                                    DoubleArrayPoint {
-                                        timestamp: make_timestamp(1001, 0),
-                                        value: vec![4.0, 5.0],
-                                    },
-                                ],
-                            },
-                        )),
-                    })),
+                ColumnarPoints {
+                    timestamps_ns: vec![1000_000_000_000, 1001_000_000_000],
+                    values: ColumnarValues::DoubleArrays(vec![
+                        vec![1.0, 2.0, 3.0],
+                        vec![4.0, 5.0],
+                    ]),
                 },
             );
 
             let string_array_series = make_series(
                 "string_arrays",
-                Points {
-                    points_type: Some(PointsType::ArrayPoints(ArrayPoints {
-                        array_type: Some(ArrayType::StringArrayPoints(
-                            nominal_api::tonic::io::nominal::scout::api::proto::StringArrayPoints {
-                                points: vec![
-                                    StringArrayPoint {
-                                        timestamp: make_timestamp(1000, 0),
-                                        value: vec!["a".to_string(), "b".to_string()],
-                                    },
-                                    StringArrayPoint {
-                                        timestamp: make_timestamp(1001, 0),
-                                        value: vec![
-                                            "c".to_string(),
-                                            "d".to_string(),
-                                            "e".to_string(),
-                                        ],
-                                    },
-                                ],
-                            },
-                        )),
-                    })),
+                ColumnarPoints {
+                    timestamps_ns: vec![1000_000_000_000, 1001_000_000_000],
+                    values: ColumnarValues::StringArrays(vec![
+                        vec!["a".to_string(), "b".to_string()],
+                        vec!["c".to_string(), "d".to_string(), "e".to_string()],
+                    ]),
                 },
             );
 
             let struct_series = make_series(
                 "structs",
-                Points {
-                    points_type: Some(PointsType::StructPoints(StructPoints {
-                        points: vec![
-                            nominal_api::tonic::io::nominal::scout::api::proto::StructPoint {
-                                timestamp: make_timestamp(1000, 0),
-                                json_string: r#"{"key": "value"}"#.to_string(),
-                            },
-                            nominal_api::tonic::io::nominal::scout::api::proto::StructPoint {
-                                timestamp: make_timestamp(1001, 0),
-                                json_string: r#"{"count": 42}"#.to_string(),
-                            },
-                        ],
-                    })),
+                ColumnarPoints {
+                    timestamps_ns: vec![1000_000_000_000, 1001_000_000_000],
+                    values: ColumnarValues::Structs(vec![
+                        r#"{"key": "value"}"#.to_string(),
+                        r#"{"count": 42}"#.to_string(),
+                    ]),
                 },
             );
 
             let uint64_series = make_series(
                 "uint64s",
-                Points {
-                    points_type: Some(PointsType::Uint64Points(Uint64Points {
-                        points: vec![
-                            nominal_api::tonic::io::nominal::scout::api::proto::Uint64Point {
-                                timestamp: make_timestamp(1000, 0),
-                                value: u64::MAX,
-                            },
-                            nominal_api::tonic::io::nominal::scout::api::proto::Uint64Point {
-                                timestamp: make_timestamp(1001, 0),
-                                value: 12345678901234567890,
-                            },
-                        ],
-                    })),
+                ColumnarPoints {
+                    timestamps_ns: vec![1000_000_000_000, 1001_000_000_000],
+                    values: ColumnarValues::Uint64s(vec![u64::MAX, 12345678901234567890]),
                 },
             );
 
-            let request = WriteRequestNominal {
-                series: vec![
-                    double_series,
-                    long_series,
-                    string_series,
-                    double_array_series,
-                    string_array_series,
-                    struct_series,
-                    uint64_series,
-                ],
-                session_name: None,
-            };
+            let request = make_write_request(vec![
+                double_series,
+                long_series,
+                string_series,
+                double_array_series,
+                string_array_series,
+                struct_series,
+                uint64_series,
+            ]);
 
-            consumer.consume(&request).unwrap();
+            consumer.consume(Arc::new(request)).unwrap();
 
             // Flush the writer by dropping it
             drop(consumer);
@@ -766,16 +583,9 @@ mod tests {
                     }
                 });
 
-                let values =
-                    fields.iter().find_map(
-                        |(name, value)| {
-                            if name == "values" {
-                                Some(value)
-                            } else {
-                                None
-                            }
-                        },
-                    );
+                let values = fields.iter().find_map(|(name, value)| {
+                    if name == "values" { Some(value) } else { None }
+                });
 
                 if let (Some(channel), Some(Value::Array(values))) = (channel, values) {
                     assert_eq!(values.len(), 2, "Channel {} should have 2 values", channel);
@@ -899,15 +709,8 @@ mod tests {
 
     #[test]
     fn reopening_path_with_overwrite_truncates_to_valid_avro_file() {
-        // Write 500 points, then re-open the same path with overwrite=true
-        // and write 5 points. Both passes must produce a file that reads back
-        // cleanly with the expected point count, AND the second write must
-        // shrink the file at the filesystem level — not just produce a
-        // readable record count. Without truncate, the second pass would
-        // overwrite from offset 0 and leave the tail of the longer first
-        // file intact, corrupting the reader stream.
         let tmp_file = NamedTempFile::new().unwrap();
-        let path: PathBuf = tmp_file.path().to_path_buf();
+        let path: std::path::PathBuf = tmp_file.path().to_path_buf();
 
         write_integer_points(&path, 500);
         assert_eq!(read_integer_point_count(&path), 500);
@@ -925,10 +728,8 @@ mod tests {
 
     #[test]
     fn dropping_consumer_flushes_buffered_records() {
-        // Defensive test against future misuse of avro api (writing without flushing).
-        // Current stream implementation uses .extend(), which flushes internally.
         let tmp_file = NamedTempFile::new().unwrap();
-        let path: PathBuf = tmp_file.path().to_path_buf();
+        let path: std::path::PathBuf = tmp_file.path().to_path_buf();
 
         {
             let consumer = AvroFileConsumer::new_with_full_path(&path, true, None).unwrap();
@@ -943,8 +744,6 @@ mod tests {
             record.put("tags", HashMap::<String, String>::new());
 
             consumer.writer.lock().append(record).unwrap();
-            // consumer drops here — the only thing that can land the buffered
-            // record on disk is a flush from the Drop impl.
         }
 
         assert_eq!(
@@ -956,24 +755,19 @@ mod tests {
 
     #[test]
     fn new_with_full_path_errors_when_overwrite_false_and_path_exists() {
-        // Pre-create a file at the target path; opening with overwrite=false
-        // must fail rather than silently destroying the existing data.
         let tmp_file = NamedTempFile::new().unwrap();
-        let path: PathBuf = tmp_file.path().to_path_buf();
+        let path: std::path::PathBuf = tmp_file.path().to_path_buf();
         std::fs::write(&path, b"prior content").unwrap();
 
         let err = AvroFileConsumer::new_with_full_path(&path, false, None)
             .expect_err("expected AlreadyExists when overwrite=false and file exists");
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
 
-        // Pre-existing bytes must be untouched.
         assert_eq!(std::fs::read(&path).unwrap(), b"prior content");
     }
 
     #[test]
     fn new_with_full_path_succeeds_when_overwrite_false_and_path_missing() {
-        // overwrite=false should still create a brand-new file; the guard is
-        // only against clobbering existing content.
         let tmp_dir = tempfile::tempdir().unwrap();
         let path = tmp_dir.path().join("fresh.avro");
 
@@ -984,7 +778,7 @@ mod tests {
     #[test]
     fn writes_dataset_rid_to_avro_user_metadata() {
         let tmp_file = NamedTempFile::new().unwrap();
-        let path: PathBuf = tmp_file.path().to_path_buf();
+        let path: std::path::PathBuf = tmp_file.path().to_path_buf();
         let rid = ResourceIdentifier::new("ri.catalog.main.dataset.abc123").unwrap();
 
         write_integer_points_with(&path, 1, true, Some(rid.clone()));
@@ -996,44 +790,36 @@ mod tests {
     #[test]
     fn omits_dataset_rid_metadata_when_none() {
         let tmp_file = NamedTempFile::new().unwrap();
-        let path: PathBuf = tmp_file.path().to_path_buf();
+        let path: std::path::PathBuf = tmp_file.path().to_path_buf();
 
         write_integer_points_with(&path, 1, true, None);
 
         assert!(read_dataset_rid_metadata(&path).is_none());
     }
 
-    fn write_integer_points(path: &PathBuf, count: i64) {
+    fn write_integer_points(path: &std::path::PathBuf, count: i64) {
         write_integer_points_with(path, count, true, None);
     }
 
     fn write_integer_points_with(
-        path: &PathBuf,
+        path: &std::path::PathBuf,
         count: i64,
         overwrite: bool,
         dataset_rid: Option<ResourceIdentifier>,
     ) {
-        let points = (0..count)
-            .map(
-                |i| nominal_api::tonic::io::nominal::scout::api::proto::IntegerPoint {
-                    timestamp: make_timestamp(i, 0),
-                    value: i,
-                },
-            )
-            .collect();
         let consumer = AvroFileConsumer::new_with_full_path(path, overwrite, dataset_rid).unwrap();
-        consumer
-            .append_series(&[make_series(
-                "ch",
-                Points {
-                    points_type: Some(PointsType::IntegerPoints(IntegerPoints { points })),
-                },
-            )])
-            .unwrap();
-        // Consumer drops at end of scope, flushing the avro writer to disk.
+        let series = WriteSeries {
+            channel: "ch".to_string(),
+            tags: HashMap::new(),
+            points: ColumnarPoints {
+                timestamps_ns: (0..count).map(|i| i * 1_000_000_000).collect(),
+                values: ColumnarValues::Integers((0..count).collect()),
+            },
+        };
+        consumer.append_series(&[series]).unwrap();
     }
 
-    fn read_integer_point_count(path: &PathBuf) -> usize {
+    fn read_integer_point_count(path: &std::path::PathBuf) -> usize {
         let reader = Reader::new(std::fs::File::open(path).unwrap()).unwrap();
         let mut total = 0;
         for record in reader {
@@ -1052,7 +838,7 @@ mod tests {
         total
     }
 
-    fn read_dataset_rid_metadata(path: &PathBuf) -> Option<String> {
+    fn read_dataset_rid_metadata(path: &std::path::PathBuf) -> Option<String> {
         let file = std::fs::File::open(path).unwrap();
         let reader = Reader::new(file).unwrap();
         reader

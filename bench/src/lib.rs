@@ -1,17 +1,19 @@
-use nominal_async_streaming::client::NominalApiClients;
-use nominal_async_streaming::consumer::{
-    AvroFileConsumer, ConsumerResult, ListeningWriteRequestConsumer, NominalCoreConsumer,
-    WriteRequestConsumer,
-};
-use nominal_async_streaming::listener::LoggingListener;
-use nominal_async_streaming::prelude::{
-    BearerToken, PointsType, ResourceIdentifier, WriteRequestNominal,
-};
 use std::cmp::max;
-use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::thread;
 use std::time::Duration;
+
+use conjure_object::BearerToken;
+use conjure_object::ResourceIdentifier;
+use nominal_async_streaming::consumer::{
+    AvroFileConsumer, ConsumerResult, ListeningWriteRequestConsumer, WriteRequestConsumer,
+};
+use nominal_async_streaming::consumer::grpc::GrpcStreamConsumer;
+use nominal_async_streaming::listener::LoggingListener;
+use nominal_async_streaming::stream::NominalDatasetStream;
+use nominal_async_streaming::stream::NominalStreamOpts;
+use nominal_async_streaming::types::{ColumnarValues, WriteRequest};
 use tokio::runtime::Handle;
 
 pub static DATA_SOURCE_RID: &str =
@@ -23,7 +25,7 @@ const STAGING_API_URL: &str = "https://api-staging.gov.nominal.io/api";
 pub struct FakeRequestConsumer(Duration);
 
 impl WriteRequestConsumer for FakeRequestConsumer {
-    fn consume(&self, _request: &WriteRequestNominal) -> ConsumerResult<()> {
+    fn consume(&self, _request: Arc<WriteRequest>) -> ConsumerResult<()> {
         thread::sleep(self.0);
         Ok(())
     }
@@ -41,22 +43,20 @@ pub struct SimulatedRequestConsumer {
 }
 
 impl WriteRequestConsumer for SimulatedRequestConsumer {
-    fn consume(&self, request: &WriteRequestNominal) -> ConsumerResult<()> {
-        let total_points = request
+    fn consume(&self, request: Arc<WriteRequest>) -> ConsumerResult<()> {
+        let total_points: usize = request
             .series
             .iter()
-            .map(
-                |s| match s.points.as_ref().unwrap().points_type.as_ref().unwrap() {
-                    PointsType::DoublePoints(dp) => dp.points.len(),
-                    PointsType::StringPoints(sp) => sp.points.len(),
-                    PointsType::IntegerPoints(ip) => ip.points.len(),
-                    PointsType::Uint64Points(uint_p) => uint_p.points.len(),
-                    PointsType::StructPoints(sp) => sp.points.len(),
-                    PointsType::ArrayPoints(_) => panic!("array points not supported"),
-                },
-            )
-            .reduce(|l, r| l + r)
-            .unwrap_or_default();
+            .map(|s| match &s.points.values {
+                ColumnarValues::Doubles(v) => v.len(),
+                ColumnarValues::Strings(v) => v.len(),
+                ColumnarValues::Integers(v) => v.len(),
+                ColumnarValues::Uint64s(v) => v.len(),
+                ColumnarValues::Structs(v) => v.len(),
+                ColumnarValues::DoubleArrays(v) => v.len(),
+                ColumnarValues::StringArrays(v) => v.len(),
+            })
+            .sum();
 
         let sleep_duration = max(
             self.duration_per_point * (total_points as u32) + self.added_latency,
@@ -68,9 +68,7 @@ impl WriteRequestConsumer for SimulatedRequestConsumer {
     }
 }
 
-pub fn core_consumer(
-    handle: Handle,
-) -> ListeningWriteRequestConsumer<NominalCoreConsumer<BearerToken>> {
+pub fn core_stream(handle: Handle) -> NominalDatasetStream {
     let token = BearerToken::new(
         std::env::var("STAGING_BEARER_TOKEN")
             .expect("STAGING_BEARER_TOKEN environment variable not set")
@@ -78,16 +76,23 @@ pub fn core_consumer(
     )
     .expect("Invalid token");
 
-    let data_source_rid = ResourceIdentifier::from_str(DATA_SOURCE_RID).unwrap();
+    let data_source_rid: ResourceIdentifier = std::str::FromStr::from_str(DATA_SOURCE_RID).unwrap();
 
-    let core_consumer = NominalCoreConsumer::new(
-        NominalApiClients::from_uri(STAGING_API_URL),
+    let unflushed_points = Arc::new(AtomicUsize::new(0));
+    let consumer = GrpcStreamConsumer::new(
+        STAGING_API_URL,
+        token.as_str(),
+        data_source_rid.to_string().as_str(),
+        Arc::clone(&unflushed_points),
         handle,
-        token.clone(),
-        data_source_rid.clone(),
+        (),
+        NominalStreamOpts::default().max_reconnect_attempts,
     );
-
-    ListeningWriteRequestConsumer::new(core_consumer, vec![Arc::new(LoggingListener)])
+    NominalDatasetStream::new_with_consumer_shared(
+        consumer,
+        NominalStreamOpts::default(),
+        unflushed_points,
+    )
 }
 
 pub fn file_consumer() -> ListeningWriteRequestConsumer<AvroFileConsumer> {

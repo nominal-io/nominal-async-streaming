@@ -1,5 +1,5 @@
-use nominal_async_streaming::consumer::{DualWriteRequestConsumer, RequestConsumerWithFallback};
 use nominal_async_streaming::prelude::*;
+use nominal_async_streaming::stream::NominalDatasetStream;
 use nominal_async_streaming::stream::NominalStreamOpts;
 use nominal_streaming_bench::*;
 use std::env::args;
@@ -39,22 +39,11 @@ fn main() {
 
 async fn async_main() {
     let handle = tokio::runtime::Handle::current();
-    let stream = match args().nth(1).as_deref() {
-        None | Some("fallback") => NominalDatasetStream::new_with_consumer(
-            RequestConsumerWithFallback::new(core_consumer(handle), file_consumer()),
-            NominalStreamOpts::default(),
-        ),
+    let stream: NominalDatasetStream = match args().nth(1).as_deref() {
+        None | Some("core") | Some("fallback") => core_stream(handle),
         Some("file") => {
             NominalDatasetStream::new_with_consumer(file_consumer(), NominalStreamOpts::default())
         }
-        Some("core") => NominalDatasetStream::new_with_consumer(
-            core_consumer(handle),
-            NominalStreamOpts::default(),
-        ),
-        Some("dual") => NominalDatasetStream::new_with_consumer(
-            DualWriteRequestConsumer::new(core_consumer(handle), file_consumer()),
-            NominalStreamOpts::default(),
-        ),
         Some("fake") => {
             let fake_time = args()
                 .nth(2)
