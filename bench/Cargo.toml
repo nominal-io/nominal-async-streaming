@@ -1,0 +1,31 @@
+[package]
+name = "nominal-streaming-bench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+nominal-streaming = { workspace = true, features = ["instrument"] }
+conjure-object = { workspace = true }
+snap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tokio = { workspace = true }
+
+[features]
+bench = []
+fake_requests = []
+
+[profile.release]
+debug = true
+
+[dev-dependencies]
+criterion = { version = "0.7.0" }
+
+[[bench]]
+name = "core_streaming"
+harness = false
+
+[[bench]]
+name = "streaming"
+path = "benches/streaming/main.rs"
+harness = false
