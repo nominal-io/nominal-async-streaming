@@ -1,7 +1,7 @@
 extern crate nominal_streaming;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use nominal_streaming::prelude::*;
+use nominal_async_streaming::prelude::*;
 use nominal_streaming_bench::SimulatedRequestConsumer;
 use std::time::{Duration, UNIX_EPOCH};
 use tracing_subscriber::EnvFilter;

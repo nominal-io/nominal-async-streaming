@@ -1,10 +1,10 @@
-use nominal_streaming::client::NominalApiClients;
-use nominal_streaming::consumer::{
+use nominal_async_streaming::client::NominalApiClients;
+use nominal_async_streaming::consumer::{
     AvroFileConsumer, ConsumerResult, ListeningWriteRequestConsumer, NominalCoreConsumer,
     WriteRequestConsumer,
 };
-use nominal_streaming::listener::LoggingListener;
-use nominal_streaming::prelude::{
+use nominal_async_streaming::listener::LoggingListener;
+use nominal_async_streaming::prelude::{
     BearerToken, PointsType, ResourceIdentifier, WriteRequestNominal,
 };
 use std::cmp::max;

@@ -22,7 +22,7 @@ For example:
 - A file stream is constructed as:
 
   ```rust,no_run
-  use nominal_streaming::stream::NominalDatasetStreamBuilder;
+  use nominal_async_streaming::stream::NominalDatasetStreamBuilder;
 
   let stream = NominalDatasetStreamBuilder::new()
       .stream_to_file("my_data.avro")
@@ -75,8 +75,8 @@ If the upload fails (say because of network errors), we'd like to instead send t
 Note that we set up the async [Tokio runtime](https://tokio.rs/), since that is required by the underlying [`NominalCoreConsumer`](https://docs.rs/nominal-streaming/latest/nominal_streaming/consumer/struct.NominalCoreConsumer.html).
 
 ```rust,no_run
-use nominal_streaming::prelude::*;
-use nominal_streaming::stream::NominalDatasetStreamBuilder;
+use nominal_async_streaming::prelude::*;
+use nominal_async_streaming::stream::NominalDatasetStreamBuilder;
 
 use std::time::UNIX_EPOCH;
 

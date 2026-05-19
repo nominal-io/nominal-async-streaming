@@ -1,11 +1,11 @@
 [package]
-name = "nominal-streaming"
+name = "nominal-async-streaming"
 description = "Library for durable, low-latency streaming into Nominal Core"
 edition = "2021"
 license = "MIT"
 version = "0.9.1"
 readme = "../README.md"
-repository = "https://github.com/nominal-io/nominal-streaming"
+repository = "https://github.com/nominal-io/nominal-async-streaming"
 
 [features]
 default = ["logging"]

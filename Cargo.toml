@@ -1,9 +1,15 @@
 [workspace]
-members = ["nominal-streaming", "py-nominal-streaming", "xtask", "xtask/bench", "bench"]
+members = [
+    "nominal-async-streaming",
+    "py-nominal-async-streaming",
+    "xtask",
+    "xtask/bench",
+    "bench",
+]
 resolver = "2"
 
 # Require opt-in for building python bindings (should be built with maturin, not cargo)
-default-members = ["nominal-streaming"]
+default-members = ["nominal-async-streaming"]
 
 [workspace.dependencies]
 apache-avro = { version = "0.17.0", features = ["snappy"] }
@@ -33,8 +39,8 @@ test-log = { version = "0.2.20", features = ["trace"] }
 tempfile = "3"
 
 # Allow workspace packages to access core package
-nominal-streaming = { path = "nominal-streaming" }
-py-nominal-streaming = { path = "py-nominal-streaming" }
+nominal-async-streaming = { path = "nominal-async-streaming" }
+py-nominal-async-streaming = { path = "py-nominal-async-streaming" }
 
 [profile.release]
 debug = true

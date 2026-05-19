@@ -3,7 +3,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use nominal_streaming::stream::NominalStreamOpts;
+use nominal_async_streaming::stream::NominalStreamOpts;
 use pyo3::prelude::*;
 
 #[pyclass]

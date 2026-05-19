@@ -1,5 +1,6 @@
-# Nominal Streaming
+# Nominal Async Streaming
 
-`nominal-streaming` is a Rust library for streaming data into Nominal Core.
+`nominal-async-streaming` is an experimental fork of `nominal-streaming` utilizing a bidirectional
+asynchronous streaming protocol to maximize throughput when streaming to Nominal Core.
 
 Please refer to the crate documentation at https://docs.rs/nominal-streaming/latest/nominal_streaming/

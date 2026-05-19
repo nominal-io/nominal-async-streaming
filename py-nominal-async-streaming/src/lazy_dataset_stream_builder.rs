@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use anyhow::anyhow;
 use anyhow::Result;
-use nominal_streaming::prelude::*;
-use nominal_streaming::stream::NominalDatasetStreamBuilder;
+use nominal_async_streaming::prelude::*;
+use nominal_async_streaming::stream::NominalDatasetStreamBuilder;
 
 use crate::nominal_stream_opts::PyNominalStreamOpts;
 

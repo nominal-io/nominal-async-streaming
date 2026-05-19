@@ -1722,7 +1722,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nominal-streaming"
+name = "nominal-async-streaming"
 version = "0.9.1"
 dependencies = [
  "apache-avro",
@@ -1756,7 +1756,7 @@ version = "0.1.0"
 dependencies = [
  "conjure-object",
  "criterion",
- "nominal-streaming",
+ "nominal-async-streaming",
  "snap",
  "tokio",
  "tracing",
@@ -2085,7 +2085,7 @@ dependencies = [
  "anyhow",
  "crossbeam-channel",
  "nominal-api",
- "nominal-streaming",
+ "nominal-async-streaming",
  "once_cell",
  "openssl",
  "pyo3",

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use nominal_api::tonic::google::protobuf::Timestamp;
-use nominal_streaming::prelude::*;
+use nominal_async_streaming::prelude::*;
 use pyo3::exceptions::PyTypeError;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;

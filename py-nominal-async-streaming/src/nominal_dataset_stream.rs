@@ -7,8 +7,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use ::nominal_streaming::prelude::*;
-use nominal_streaming::prelude::BearerToken;
+use ::nominal_async_streaming::prelude::*;
+use nominal_async_streaming::prelude::BearerToken;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;

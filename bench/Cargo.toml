@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-nominal-streaming = { workspace = true, features = ["instrument"] }
+nominal-async-streaming = { workspace = true, features = ["instrument"] }
 conjure-object = { workspace = true }
 snap = { workspace = true }
 tracing = { workspace = true }

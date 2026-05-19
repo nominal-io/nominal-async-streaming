@@ -35,8 +35,8 @@ fn bench_streaming(c: &mut Criterion) {
     use std::time::UNIX_EPOCH;
 
     use criterion::Throughput;
-    use nominal_streaming::client::NominalApiClients;
-    use nominal_streaming::prelude::*;
+    use nominal_async_streaming::client::NominalApiClients;
+    use nominal_async_streaming::prelude::*;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

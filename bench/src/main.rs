@@ -1,6 +1,6 @@
-use nominal_streaming::consumer::{DualWriteRequestConsumer, RequestConsumerWithFallback};
-use nominal_streaming::prelude::*;
-use nominal_streaming::stream::NominalStreamOpts;
+use nominal_async_streaming::consumer::{DualWriteRequestConsumer, RequestConsumerWithFallback};
+use nominal_async_streaming::prelude::*;
+use nominal_async_streaming::stream::NominalStreamOpts;
 use nominal_streaming_bench::*;
 use std::env::args;
 use std::time::{Duration, Instant, UNIX_EPOCH};

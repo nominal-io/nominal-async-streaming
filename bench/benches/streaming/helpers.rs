@@ -3,11 +3,11 @@ use std::time::UNIX_EPOCH;
 
 use conjure_object::BearerToken;
 use conjure_object::ResourceIdentifier;
-use nominal_streaming::client::NominalApiClients;
-use nominal_streaming::consumer::NominalCoreConsumer;
-use nominal_streaming::prelude::*;
-use nominal_streaming::stream::NominalDatasetStream;
-use nominal_streaming::stream::NominalStreamOpts;
+use nominal_async_streaming::client::NominalApiClients;
+use nominal_async_streaming::consumer::NominalCoreConsumer;
+use nominal_async_streaming::prelude::*;
+use nominal_async_streaming::stream::NominalDatasetStream;
+use nominal_async_streaming::stream::NominalStreamOpts;
 
 pub fn make_double_points(n: usize, enqueue_ns: u64) -> Vec<DoublePoint> {
     let now_ns = UNIX_EPOCH.elapsed().unwrap().as_nanos() as i64;

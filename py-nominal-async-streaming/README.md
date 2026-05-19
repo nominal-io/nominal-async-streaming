@@ -1,6 +1,6 @@
-# nominal-streaming Python Bindings
+# nominal-async-streaming Python Bindings
 
-`nominal-streaming` is a thin python wrapper around the existing [nominal-streaming rust crate](https://crates.io/crates/nominal-streaming).
+`nominal-streaming` is a thin python wrapper around the existing [nominal-async-streaming rust crate](https://crates.io/crates/nominal-async-streaming).
 Usage semantics remain largely the same, but with some slight alterations to allow for a more pythonic interface.
 
 The library aims to balance three concerns:
