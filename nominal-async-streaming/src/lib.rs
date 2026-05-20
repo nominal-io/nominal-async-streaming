@@ -255,6 +255,7 @@ mod tests {
                 request_dispatcher_tasks: 4,
                 base_api_url: PRODUCTION_API_URL.to_string(),
                 max_reconnect_attempts: 2,
+                ..NominalStreamOpts::default()
             },
         );
 

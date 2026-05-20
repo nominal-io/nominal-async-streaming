@@ -9,6 +9,7 @@ use conjure_object::ResourceIdentifier;
 use nominal_async_streaming::consumer::{
     AvroFileConsumer, ConsumerResult, ListeningWriteRequestConsumer, WriteRequestConsumer,
 };
+use nominal_async_streaming::consumer::grpc::GrpcCompression;
 use nominal_async_streaming::consumer::grpc::GrpcStreamConsumer;
 use nominal_async_streaming::listener::LoggingListener;
 use nominal_async_streaming::stream::NominalDatasetStream;
@@ -79,6 +80,7 @@ pub fn core_stream(handle: Handle) -> NominalDatasetStream {
     let data_source_rid: ResourceIdentifier = std::str::FromStr::from_str(DATA_SOURCE_RID).unwrap();
 
     let unflushed_points = Arc::new(AtomicUsize::new(0));
+    let opts = NominalStreamOpts::default();
     let consumer = GrpcStreamConsumer::new(
         STAGING_API_URL,
         token.as_str(),
@@ -86,13 +88,12 @@ pub fn core_stream(handle: Handle) -> NominalDatasetStream {
         Arc::clone(&unflushed_points),
         handle,
         (),
-        NominalStreamOpts::default().max_reconnect_attempts,
+        opts.max_reconnect_attempts,
+        opts.grpc_stream_count,
+        opts.grpc_max_inflight_frames,
+        GrpcCompression::None,
     );
-    NominalDatasetStream::new_with_consumer_shared(
-        consumer,
-        NominalStreamOpts::default(),
-        unflushed_points,
-    )
+    NominalDatasetStream::new_with_consumer_shared(consumer, opts, unflushed_points)
 }
 
 pub fn file_consumer() -> ListeningWriteRequestConsumer<AvroFileConsumer> {

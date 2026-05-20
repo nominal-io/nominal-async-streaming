@@ -14,8 +14,8 @@ fn main() -> ExitCode {
     let load_baseline = flag_value(&extra, "--baseline");
     let bench_url = flag_value(&extra, "--url");
 
-    // Strip --url <value> before forwarding to criterion.
-    let criterion_args = strip_flag(&extra, "--url");
+    // Strip xtask-only flags before forwarding to criterion.
+    let criterion_args = strip_flag(&strip_flag(&extra, "--url"), "--baseline");
 
     let mut cmd = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     cmd.args([

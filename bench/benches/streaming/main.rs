@@ -1,12 +1,18 @@
-/// Each iteration creates a fresh `NominalDatasetStream`, fires `n_enqueues`
-/// calls with bus-stop inter-arrival delays, then drops the stream — which
-/// blocks until `unflushed_points == 0`. Two timing signals are captured:
+/// Each benchmark creates one `NominalDatasetStream` per criterion sample (not per iteration)
+/// and keeps it alive for all `iters` iterations in that sample. This pre-warms the gRPC
+/// connection so TCP/TLS setup cost is not charged to the timing loop.
+///
+/// Within each iteration: the benchmark fires `n_enqueues` calls with bus-stop inter-arrival
+/// delays, then calls `stream.flush()` — which blocks until all in-flight requests are
+/// acknowledged — before starting the next iteration.
+///
+/// Two timing signals are captured:
 ///
 /// - `Mean(ms)` (Criterion): producer active time — enqueue overhead only,
 ///   inter-arrival sleeps subtracted. Approximates throughput under continuous load.
 /// - Throughput: derived from session time — wall clock from first enqueue until
-///   `drop(stream)` returns (all in-flight requests acknowledged). Includes
-///   inter-arrival sleeps and final drain; represents end-to-end delivery rate.
+///   `flush()` returns (all in-flight requests acknowledged). Includes inter-arrival
+///   sleeps and final drain; represents end-to-end delivery rate.
 ///
 /// Bus-stop model: every 5th arrival is back-to-back (burst); the rest wait
 /// `inter_arrival_ms`. The total session length exceeds `max_request_delay`
@@ -70,25 +76,40 @@ fn bench_streaming(c: &mut Criterion) {
         }
     };
 
+    let is_mock = base_url.starts_with("http://127.0.0.1");
+
     let cd = ChannelDescriptor::new("bench");
 
     // (n_enqueues, pts_per_enqueue, inter_arrival_delay_ms)
     let workloads: &[(usize, usize, u64)] = &[
-        (10, 10_000_000, 19),
-        (10, 1_000_000, 19),
-        (10, 10_000, 19),
-        (10, 100, 19),
-        (10, 1, 19),
+        (50, 10_000_000, 19),
+        (50, 1_000_000, 19),
+        (50, 10_000, 19),
+        (50, 100, 19),
+        (50, 1, 19),
     ];
 
     use nominal_async_streaming::stream::NominalDatasetStream;
-    type MakeFn = fn(&tokio::runtime::Handle, &str, &str, &str) -> NominalDatasetStream;
-    let variants: &[(&str, MakeFn)] = &[
-        ("http", make_stream),
-        ("grpc_fallback", make_stream_with_fallback),
-    ];
+    type MakeFn = fn(&tokio::runtime::Handle, &str, &str, &str, Duration) -> NominalDatasetStream;
 
-    for &(group_name, make_fn) in variants {
+    // grpc_snappy only runs against the mock server (real grpc-java doesn't support it).
+    // grpc, grpc_fallback, and grpc_gzip run against both mock and real servers.
+    let variants: Vec<(&str, MakeFn)> = {
+        let mut v: Vec<(&str, MakeFn)> = vec![
+            ("grpc", make_stream),
+            ("grpc_fallback", make_stream_with_fallback),
+            ("grpc_gzip", make_stream_gzip),
+        ];
+        if is_mock {
+            v.push(("grpc_snappy", make_stream_snappy));
+        }
+        v
+    };
+
+    for (group_name, make_fn) in &variants {
+        let group_name = *group_name;
+        let make_fn = *make_fn;
+
         let mut group = c.benchmark_group(group_name);
         group.sample_size(15);
         group.measurement_time(Duration::from_secs(5));
@@ -98,22 +119,29 @@ fn bench_streaming(c: &mut Criterion) {
             let total_pts = n_enqueues * pts_per;
             let label = format!("{}x{}pts_{}ms", n_enqueues, pts_per, delay_ms);
 
-            let make = || make_fn(rt.handle(), &token, &dataset_rid, &base_url);
+            // Scale drain timeout with workload size: 1s per 1K total elements, min 60s, max 600s.
+            let drain_timeout = Duration::from_secs(
+                ((total_pts / 1_000) as u64).clamp(60, 600),
+            );
+            let make = || make_fn(rt.handle(), &token, &dataset_rid, &base_url, drain_timeout);
 
-            // Criterion's own warm-up phase primes the connection; no pre-bench
-            // warm-up loop here so filtered runs don't block on excluded workloads.
             latency_samples.lock().unwrap().clear();
 
             let work_ns_accum: Arc<Mutex<Vec<(u64, u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
 
             group.throughput(Throughput::Elements(total_pts as u64));
             group.bench_function(&label, |b| {
+                // Create one stream per criterion sample (outside the iter loop) so that
+                // TCP/TLS connection setup is not charged to the timing loop.
+                let stream = make();
                 b.iter_custom(|iters| {
+                    let bp_arc = Arc::clone(&stream.batch_processor_ns);
+                    let disp_arc = Arc::clone(&stream.dispatcher_ns);
+                    let had_errors = Arc::clone(&stream.had_errors);
                     let mut total = Duration::ZERO;
                     for _ in 0..iters {
-                        let stream = make();
-                        let bp_arc = Arc::clone(&stream.batch_processor_ns);
-                        let disp_arc = Arc::clone(&stream.dispatcher_ns);
+                        let bp_before = bp_arc.load(std::sync::atomic::Ordering::Relaxed);
+                        let disp_before = disp_arc.load(std::sync::atomic::Ordering::Relaxed);
                         let mut work = Duration::ZERO;
                         let t_session = Instant::now();
                         let mut t = t_session;
@@ -127,19 +155,26 @@ fn bench_streaming(c: &mut Criterion) {
                             }
                         }
                         work += t.elapsed();
-                        let t_drop = Instant::now();
-                        drop(stream); // blocks until all in-flight requests are acknowledged
-                        work += t_drop.elapsed();
+                        let t_flush = Instant::now();
+                        stream.flush(); // blocks until all in-flight requests are acknowledged
+                        work += t_flush.elapsed();
+                        assert!(
+                            !had_errors.load(std::sync::atomic::Ordering::Acquire),
+                            "consumer error in bench iteration for {group_name}/{label}"
+                        );
                         total += work;
                         let session_ns = t_session.elapsed().as_nanos() as u64;
-                        work_ns_accum.lock().unwrap().push((
-                            bp_arc.load(std::sync::atomic::Ordering::Relaxed),
-                            disp_arc.load(std::sync::atomic::Ordering::Relaxed),
-                            session_ns,
-                        ));
+                        let bp_delta = bp_arc
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            .saturating_sub(bp_before);
+                        let disp_delta = disp_arc
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            .saturating_sub(disp_before);
+                        work_ns_accum.lock().unwrap().push((bp_delta, disp_delta, session_ns));
                     }
                     total
                 });
+                drop(stream);
             });
 
             let (bp_ms, disp_ms, session_ms) = {

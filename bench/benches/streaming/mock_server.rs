@@ -1,3 +1,4 @@
+use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -7,10 +8,17 @@ use std::time::UNIX_EPOCH;
 use futures::channel::mpsc;
 use nominal_api::tonic::nominal::storage::writer::StreamBatchesRequest;
 use nominal_api::tonic::nominal::storage::writer::StreamBatchesResponse;
+use prost::Message as _;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tonic::Streaming;
+use tonic::codec::Codec;
+use tonic::codec::CompressionEncoding;
+use tonic::codec::DecodeBuf;
+use tonic::codec::Decoder;
+use tonic::codec::EncodeBuf;
+use tonic::codec::Encoder;
 use tonic::codec::ProstCodec;
 use tonic::codegen::http;
 
@@ -72,10 +80,22 @@ where
         let this = self.clone();
         Box::pin(async move {
             if path == "/nominal.storage.writer.AsyncChannelWriterService/StreamBatches" {
-                let mut grpc =
-                    tonic::server::Grpc::new(ProstCodec::<StreamBatchesResponse, StreamBatchesRequest>::default());
-                let res = grpc.streaming(StreamBatchesHandler { latency_samples: this.latency_samples }, req).await;
-                Ok(res)
+                let handler = StreamBatchesHandler { latency_samples: this.latency_samples };
+                let use_snappy = req
+                    .headers()
+                    .get("x-nominal-encoding")
+                    .map(|v| v.as_bytes() == b"snappy")
+                    .unwrap_or(false);
+                if use_snappy {
+                    let mut grpc = tonic::server::Grpc::new(SnappyServerCodec::default());
+                    Ok(grpc.streaming(handler, req).await)
+                } else {
+                    let mut grpc = tonic::server::Grpc::new(
+                        ProstCodec::<StreamBatchesResponse, StreamBatchesRequest>::default(),
+                    )
+                    .accept_compressed(CompressionEncoding::Gzip);
+                    Ok(grpc.streaming(handler, req).await)
+                }
             } else {
                 let res = http::Response::builder()
                     .status(http::StatusCode::NOT_FOUND)
@@ -140,6 +160,61 @@ fn decode_enqueue_ns_from_frame(frame: &StreamBatchesRequest) -> Option<u64> {
     let seconds = ts.seconds? as u64;
     let nanos = ts.nanos? as u64;
     Some(seconds * 1_000_000_000 + nanos)
+}
+
+// --- Snappy server codec ----------------------------------------------------
+
+/// Decodes `StreamBatchesRequest` by snappy-decompressing then prost-decoding.
+struct SnappyServerDecoder;
+
+impl Decoder for SnappyServerDecoder {
+    type Item = StreamBatchesRequest;
+    type Error = Status;
+
+    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+        use prost::bytes::Buf as _;
+        let data = src.copy_to_bytes(src.remaining());
+        let decompressed = snap::raw::Decoder::new()
+            .decompress_vec(&data)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        StreamBatchesRequest::decode(decompressed.as_slice())
+            .map(Some)
+            .map_err(|e| Status::internal(e.to_string()))
+    }
+}
+
+/// Encodes `StreamBatchesResponse` with standard prost (responses are never compressed).
+struct ProstResponseEncoder<T>(PhantomData<T>);
+
+impl<T: prost::Message> Encoder for ProstResponseEncoder<T> {
+    type Item = T;
+    type Error = Status;
+
+    fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+        use prost::bytes::BufMut as _;
+        let bytes = item.encode_to_vec();
+        dst.put_slice(&bytes);
+        Ok(())
+    }
+}
+
+/// Server-side codec: plain prost responses, snappy-compressed request decoding.
+#[derive(Default)]
+struct SnappyServerCodec;
+
+impl Codec for SnappyServerCodec {
+    type Encode = StreamBatchesResponse;
+    type Decode = StreamBatchesRequest;
+    type Encoder = ProstResponseEncoder<StreamBatchesResponse>;
+    type Decoder = SnappyServerDecoder;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        ProstResponseEncoder(PhantomData)
+    }
+
+    fn decoder(&mut self) -> SnappyServerDecoder {
+        SnappyServerDecoder
+    }
 }
 
 // --- legacy helpers for the unit tests in main.rs --------------------------

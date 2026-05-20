@@ -3,10 +3,9 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
-use conjure_object::BearerToken;
-use conjure_object::ResourceIdentifier;
 use nominal_async_streaming::consumer::ConsumerResult;
 use nominal_async_streaming::consumer::WriteRequestConsumer;
+use nominal_async_streaming::consumer::grpc::GrpcCompression;
 use nominal_async_streaming::consumer::grpc::GrpcStreamConsumer;
 use nominal_async_streaming::prelude::*;
 use nominal_async_streaming::stream::NominalDatasetStream;
@@ -56,13 +55,15 @@ impl WriteRequestConsumer for LoggingFallback {
     }
 }
 
-pub fn make_stream(
+fn make_stream_with_compression(
     rt: &tokio::runtime::Handle,
     token: &str,
     dataset_rid: &str,
     endpoint: &str,
+    drain_timeout: Duration,
+    compression: GrpcCompression,
 ) -> NominalDatasetStream {
-    let opts = NominalStreamOpts::default();
+    let opts = NominalStreamOpts { drain_timeout, ..NominalStreamOpts::default() };
     let unflushed_points = Arc::new(AtomicUsize::new(0));
     let consumer = GrpcStreamConsumer::new(
         endpoint,
@@ -72,8 +73,21 @@ pub fn make_stream(
         rt.clone(),
         (),
         opts.max_reconnect_attempts,
+        opts.grpc_stream_count,
+        opts.grpc_max_inflight_frames,
+        compression,
     );
     NominalDatasetStream::new_with_consumer_shared(consumer, opts, unflushed_points)
+}
+
+pub fn make_stream(
+    rt: &tokio::runtime::Handle,
+    token: &str,
+    dataset_rid: &str,
+    endpoint: &str,
+    drain_timeout: Duration,
+) -> NominalDatasetStream {
+    make_stream_with_compression(rt, token, dataset_rid, endpoint, drain_timeout, GrpcCompression::None)
 }
 
 pub fn make_stream_with_fallback(
@@ -81,8 +95,9 @@ pub fn make_stream_with_fallback(
     token: &str,
     dataset_rid: &str,
     endpoint: &str,
+    drain_timeout: Duration,
 ) -> NominalDatasetStream {
-    let opts = NominalStreamOpts::default();
+    let opts = NominalStreamOpts { drain_timeout, ..NominalStreamOpts::default() };
     let unflushed_points = Arc::new(AtomicUsize::new(0));
     let consumer = GrpcStreamConsumer::new(
         endpoint,
@@ -92,8 +107,33 @@ pub fn make_stream_with_fallback(
         rt.clone(),
         LoggingFallback,
         opts.max_reconnect_attempts,
+        opts.grpc_stream_count,
+        opts.grpc_max_inflight_frames,
+        GrpcCompression::None,
     );
     NominalDatasetStream::new_with_consumer_shared(consumer, opts, unflushed_points)
+}
+
+pub fn make_stream_gzip(
+    rt: &tokio::runtime::Handle,
+    token: &str,
+    dataset_rid: &str,
+    endpoint: &str,
+    drain_timeout: Duration,
+) -> NominalDatasetStream {
+    make_stream_with_compression(rt, token, dataset_rid, endpoint, drain_timeout, GrpcCompression::Gzip)
+}
+
+/// Application-level snappy compression. Only works with the mock gRPC server;
+/// the real Nominal backend does not support this encoding.
+pub fn make_stream_snappy(
+    rt: &tokio::runtime::Handle,
+    token: &str,
+    dataset_rid: &str,
+    endpoint: &str,
+    drain_timeout: Duration,
+) -> NominalDatasetStream {
+    make_stream_with_compression(rt, token, dataset_rid, endpoint, drain_timeout, GrpcCompression::Snappy)
 }
 
 pub fn run_session(

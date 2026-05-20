@@ -34,6 +34,7 @@ use crate::consumer::DualWriteRequestConsumer;
 use crate::consumer::ListeningWriteRequestConsumer;
 use crate::consumer::RequestConsumerWithFallback;
 use crate::consumer::WriteRequestConsumer;
+use crate::consumer::grpc::GrpcCompression;
 use crate::consumer::grpc::GrpcStreamConsumer;
 use crate::listener::LoggingListener;
 use crate::types::ChannelDescriptor;
@@ -52,6 +53,14 @@ pub struct NominalStreamOpts {
     pub request_dispatcher_tasks: usize,
     pub base_api_url: String,
     pub max_reconnect_attempts: u32,
+    pub drain_timeout: Duration,
+    /// Number of independent gRPC streams to open. Round-robin across all of them gives
+    /// server-side parallelism matching `request_dispatcher_tasks` concurrent HTTP connections.
+    pub grpc_stream_count: usize,
+    /// Capacity of the per-stream async channel used to pipeline frames to the server.
+    /// Higher values allow more frames to be in-flight simultaneously so the server
+    /// can process them in parallel on its write executor (default: 32).
+    pub grpc_max_inflight_frames: usize,
 }
 
 impl Default for NominalStreamOpts {
@@ -63,6 +72,9 @@ impl Default for NominalStreamOpts {
             request_dispatcher_tasks: 8,
             base_api_url: PRODUCTION_API_URL.to_string(),
             max_reconnect_attempts: 2,
+            drain_timeout: Duration::from_secs(60),
+            grpc_stream_count: 1,
+            grpc_max_inflight_frames: 32,
         }
     }
 }
@@ -203,6 +215,9 @@ impl NominalDatasetStreamBuilder {
                         handle,
                         (),
                         self.opts.max_reconnect_attempts,
+                        self.opts.grpc_stream_count,
+                        self.opts.grpc_max_inflight_frames,
+                        GrpcCompression::None,
                     );
                     self.into_stream_shared(core, unflushed_points)
                 }
@@ -215,6 +230,9 @@ impl NominalDatasetStreamBuilder {
                         handle,
                         fallback,
                         self.opts.max_reconnect_attempts,
+                        self.opts.grpc_stream_count,
+                        self.opts.grpc_max_inflight_frames,
+                        GrpcCompression::None,
                     );
                     self.into_stream_shared(core, unflushed_points)
                 }
@@ -227,6 +245,9 @@ impl NominalDatasetStreamBuilder {
                         handle,
                         (),
                         self.opts.max_reconnect_attempts,
+                        self.opts.grpc_stream_count,
+                        self.opts.grpc_max_inflight_frames,
+                        GrpcCompression::None,
                     );
                     self.into_stream_shared(DualWriteRequestConsumer::new(core, file), unflushed_points)
                 }
@@ -284,6 +305,9 @@ pub struct NominalDatasetStream {
     opts: NominalStreamOpts,
     running: Arc<AtomicBool>,
     unflushed_points: Arc<AtomicUsize>,
+    /// Set to `true` if any `consume()` call returned an error.
+    /// Not SemVer-stable — intended for tests and benchmarks.
+    pub had_errors: Arc<AtomicBool>,
     primary_buffer: Arc<SeriesBuffer>,
     secondary_buffer: Arc<SeriesBuffer>,
     primary_handle: thread::JoinHandle<()>,
@@ -328,6 +352,7 @@ impl NominalDatasetStream {
             crossbeam_channel::bounded::<(WriteRequest, usize)>(opts.max_buffered_requests);
 
         let running = Arc::new(AtomicBool::new(true));
+        let had_errors = Arc::new(AtomicBool::new(false));
 
         #[cfg(feature = "instrument")]
         let batch_processor_ns = Arc::new(AtomicU64::new(0));
@@ -340,6 +365,7 @@ impl NominalDatasetStream {
                 let points_buffer = Arc::clone(&primary_buffer);
                 let running = running.clone();
                 let tx = request_tx.clone();
+                let max_per_chunk = opts.max_points_per_record;
                 #[cfg(feature = "instrument")]
                 let bp_ns = Arc::clone(&batch_processor_ns);
                 move || {
@@ -348,6 +374,7 @@ impl NominalDatasetStream {
                         points_buffer,
                         tx,
                         opts.max_request_delay,
+                        max_per_chunk,
                         #[cfg(feature = "instrument")]
                         bp_ns,
                     );
@@ -360,6 +387,7 @@ impl NominalDatasetStream {
             .spawn({
                 let secondary_buffer = Arc::clone(&secondary_buffer);
                 let running = running.clone();
+                let max_per_chunk = opts.max_points_per_record;
                 #[cfg(feature = "instrument")]
                 let bp_ns = Arc::clone(&batch_processor_ns);
                 move || {
@@ -368,6 +396,7 @@ impl NominalDatasetStream {
                         secondary_buffer,
                         request_tx,
                         opts.max_request_delay,
+                        max_per_chunk,
                         #[cfg(feature = "instrument")]
                         bp_ns,
                     );
@@ -383,6 +412,7 @@ impl NominalDatasetStream {
                 .spawn({
                     let running = Arc::clone(&running);
                     let unflushed_points = Arc::clone(&unflushed_points);
+                    let had_errors = Arc::clone(&had_errors);
                     let rx = request_rx.clone();
                     let consumer = consumer.clone();
                     #[cfg(feature = "instrument")]
@@ -392,6 +422,7 @@ impl NominalDatasetStream {
                         request_dispatcher(
                             running,
                             unflushed_points,
+                            had_errors,
                             rx,
                             consumer,
                             #[cfg(feature = "instrument")]
@@ -406,6 +437,7 @@ impl NominalDatasetStream {
             opts,
             running,
             unflushed_points,
+            had_errors,
             primary_buffer,
             secondary_buffer,
             primary_handle,
@@ -414,6 +446,25 @@ impl NominalDatasetStream {
             batch_processor_ns,
             #[cfg(feature = "instrument")]
             dispatcher_ns,
+        }
+    }
+
+    /// Blocks until all previously enqueued points have been acknowledged by the consumer.
+    ///
+    /// Unlike dropping the stream, this does not stop the background threads, so the stream
+    /// remains usable after `flush` returns. Primarily useful in benchmarks that reuse one
+    /// stream across multiple criterion iterations.
+    pub fn flush(&self) {
+        let deadline = Instant::now() + self.opts.drain_timeout;
+        loop {
+            if self.unflushed_points.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            if Instant::now() >= deadline {
+                warn!("flush timed out with unflushed points remaining");
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -799,11 +850,52 @@ impl SeriesBuffer {
     }
 }
 
+/// Split a WriteRequest whose total points exceed `max_per_chunk` into multiple smaller
+/// WriteRequests. Each chunk contains at most `max_per_chunk` points drawn from a single
+/// series. This prevents huge individual gRPC messages when a single enqueue exceeds
+/// `max_points_per_record` (which the SeriesBuffer allows when the buffer starts empty).
+fn chunk_write_request(request: WriteRequest, max_per_chunk: usize) -> Vec<(WriteRequest, usize)> {
+    let mut chunks = Vec::new();
+    for series in request.series {
+        let n = series.points.timestamps_ns.len();
+        let mut start = 0;
+        while start < n {
+            let end = (start + max_per_chunk).min(n);
+            let cnt = end - start;
+            let slice_values = match &series.points.values {
+                ColumnarValues::Doubles(v) => ColumnarValues::Doubles(v[start..end].to_vec()),
+                ColumnarValues::Strings(v) => ColumnarValues::Strings(v[start..end].to_vec()),
+                ColumnarValues::Integers(v) => ColumnarValues::Integers(v[start..end].to_vec()),
+                ColumnarValues::Uint64s(v) => ColumnarValues::Uint64s(v[start..end].to_vec()),
+                ColumnarValues::Structs(v) => ColumnarValues::Structs(v[start..end].to_vec()),
+                ColumnarValues::DoubleArrays(v) => ColumnarValues::DoubleArrays(v[start..end].to_vec()),
+                ColumnarValues::StringArrays(v) => ColumnarValues::StringArrays(v[start..end].to_vec()),
+            };
+            chunks.push((
+                WriteRequest {
+                    series: vec![WriteSeries {
+                        channel: series.channel.clone(),
+                        tags: series.tags.clone(),
+                        points: ColumnarPoints {
+                            timestamps_ns: series.points.timestamps_ns[start..end].to_vec(),
+                            values: slice_values,
+                        },
+                    }],
+                },
+                cnt,
+            ));
+            start = end;
+        }
+    }
+    chunks
+}
+
 fn batch_processor(
     running: Arc<AtomicBool>,
     points_buffer: Arc<SeriesBuffer>,
     request_chan: crossbeam_channel::Sender<(WriteRequest, usize)>,
     max_request_delay: Duration,
+    max_per_chunk: usize,
     #[cfg(feature = "instrument")] bp_ns: Arc<AtomicU64>,
 ) {
     loop {
@@ -830,17 +922,21 @@ fn batch_processor(
         }
 
         let write_request = WriteRequest { series };
-
-        if request_chan.is_full() {
-            debug!("ready to queue request but request channel is full");
-        }
-        let rep = request_chan.send((write_request, point_count));
-        debug!("queued request for processing");
-        if rep.is_err() {
-            error!("failed to send request to dispatcher");
+        let chunks = if point_count > max_per_chunk {
+            chunk_write_request(write_request, max_per_chunk)
         } else {
-            debug!("finished submitting request");
+            vec![(write_request, point_count)]
+        };
+
+        for (chunk, cnt) in chunks {
+            if request_chan.is_full() {
+                debug!("ready to queue request but request channel is full");
+            }
+            if request_chan.send((chunk, cnt)).is_err() {
+                error!("failed to send request to dispatcher");
+            }
         }
+        debug!("queued request(s) for processing");
 
         #[cfg(feature = "instrument")]
         bp_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -856,7 +952,7 @@ impl Drop for NominalDatasetStream {
         self.running.store(false, Ordering::Release);
         self.primary_handle.thread().unpark();
         self.secondary_handle.thread().unpark();
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + self.opts.drain_timeout;
         loop {
             let count = self.unflushed_points.load(Ordering::Acquire);
             if count == 0 {
@@ -877,6 +973,7 @@ impl Drop for NominalDatasetStream {
 fn request_dispatcher<C: WriteRequestConsumer + 'static>(
     running: Arc<AtomicBool>,
     unflushed_points: Arc<AtomicUsize>,
+    had_errors: Arc<AtomicBool>,
     request_rx: crossbeam_channel::Receiver<(WriteRequest, usize)>,
     consumer: Arc<C>,
     #[cfg(feature = "instrument")] disp_ns: Arc<AtomicU64>,
@@ -897,6 +994,7 @@ fn request_dispatcher<C: WriteRequestConsumer + 'static>(
                     }
                     Err(e) => {
                         error!("Failed to send request: {e:?}");
+                        had_errors.store(true, Ordering::Release);
                     }
                 }
                 #[cfg(feature = "instrument")]
